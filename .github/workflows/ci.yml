@@ -1,0 +1,25 @@
+name: ADL CI
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python: ['3.10', '3.11', '3.12', '3.13']
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install -e '.[test]'
+      - run: python -m pytest -q
+      - run: adl verify tests/fixtures/golden.jsonl --expect-head 75c83750e330ed366013296cf935f608c517e4d3eedbb040d08dd87dc44df1d6
+      - run: python examples/demo_agent.py demo.jsonl
+      - run: adl verify demo.jsonl --min-entries 264

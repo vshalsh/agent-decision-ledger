@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
+from datetime import datetime
 from typing import Any
 
 GENESIS_HASH = "0" * 64
@@ -46,3 +48,17 @@ def is_hex64(value: Any) -> bool:
         and len(value) == 64
         and all(c in "0123456789abcdef" for c in value)
     )
+
+
+_UTC_TIMESTAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?Z")
+
+
+def is_utc_timestamp(value: Any) -> bool:
+    """Require a timezone-aware UTC timestamp in the documented wire format."""
+    if not isinstance(value, str) or not _UTC_TIMESTAMP.fullmatch(value):
+        return False
+    try:
+        datetime.fromisoformat(value[:-1] + "+00:00")
+        return True
+    except ValueError:
+        return False

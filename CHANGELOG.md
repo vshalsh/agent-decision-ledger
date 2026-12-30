@@ -1,0 +1,16 @@
+# Changelog
+
+## Unreleased — core hardening and authenticated checkpoints
+
+- Safe appends reverify the full ledger and refuse rollback of an open handle's known prefix.
+- Verification enforces valid UTC timestamps, nonblank actor names, and nonblank citation sources.
+- New ledgers, reports and checkpoints use private permissions. Reports are published atomically.
+- Added independently authenticated HMAC-SHA256 prefix checkpoints, including growing-history
+  verification with a trusted ledger identity.
+- Fixed report classification for reordered physical lines and avoided rereading malformed previews.
+- Added stand-alone regression suite and a Python/OS CI matrix.
+- Original event hash recipe and golden test vectors remain unchanged.
+
+**Compatibility:** malformed legacy records that previously passed the looser verifier now fail.
+Safe append is more expensive because it scans the full history; unsafe fast mode remains
+explicitly opt-in. The checkpoint key and latest anchor must be independently protected.
