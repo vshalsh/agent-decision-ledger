@@ -1,11 +1,11 @@
-"""Reconcile the ledger with the business system. Deterministic Python, no model.
+"""Reconcile the ledger with the gateway's log and the business system. No model involved.
 
-    python -m examples.governed_refunds.reconcile OUT/ledger.jsonl OUT/business.json \\
-        --policy OUT/policy.json --cases OUT/cases.json --keys KEYS_DIR [-o reconcile.json]
+    python -m examples.governed_refunds.reconcile OUT [--keys DIR] [--ledger F] [--business F] [-o REPORT]
 
-Every check is evaluated per record and must hold for 100% of them. Exit code 0 if all
-hold, 1 on any mismatch, 2 if an input cannot be read. The verifier trusts the business
-system's rows, the two keys, the policy file and the cases file; the ledger is what it tests.
+OUT is the output directory of a run. Every check is evaluated per record and must hold for
+100% of them. Exit code 0 if all hold, 1 on any mismatch, 2 if an input cannot be read. The
+verifier trusts the keys, the business system's rows, the policy file and the cases file.
+The ledger is what it tests, and the gateway's log is checked against the gateway key.
 """
 
 from __future__ import annotations
@@ -14,36 +14,49 @@ import argparse
 import copy
 import json
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Optional
 
 from decision_ledger import verify_file
 
-from . import approval, business, execution
+from .approval import DOMAIN as APPROVAL_DOMAIN
 from .approval import INTERACTIVE_PREFIX, token_problems
 from .business import RECEIPT_FIELDS
-from .common import action_problem, digest, mac_ok, make_action
-from .execution import order_view
-from .policy import ALLOW, NEEDS_APPROVAL, decide, policy_version
+from .common import (ALLOW, ALREADY_EXECUTED, APPROVAL_DECISION, APPROVED, DENY, EXECUTED, EXECUTION, NEEDS_APPROVAL,
+                     ORDER_LOOKUP, POLICY_TEXT, POLICY_VERDICT, REFUSED, action_problem, argument_problem,
+                     close_problem, digest, is_id, make_action, refund_problem)
+from .gateway import RECEIPT_DOMAIN, STATEMENT_DOMAIN, order_view, refusal_reasons
+from .macs import mac_ok
+from .policy import decide, policy_version
 
 CHECKS = {
     "chain": "the ledger's hash chain recomputes",
+    "statement_authentic": "each gateway answer in the ledger carries the gateway's MAC and sits in a record of "
+                           "the same type, case and call",
+    "gateway_log_matches": "each statement the gateway issued is in the ledger exactly once, unchanged and in "
+                           "order, and the ledger holds no other",
     "refund_has_one_execution": "(a) each refund row has exactly one executed tool_call/tool_result pair "
                                 "with an authentic receipt equal to the row",
     "approval_before_execution": "(b) each refund that needed approval has an earlier, authentic, matching approval",
     "receipt_has_refund": "(c) each receipt in the ledger is authentic and belongs to a refund row",
     "approval_used_once": "(d) no approval token is used by two executions",
-    "verdict_recomputes": "(e) each recorded policy verdict recomputes from policy, business data and action",
+    "verdict_recomputes": "(e) each policy verdict recomputes from policy, business data and action",
+    "refusal_recomputes": "each refusal by the gateway recomputes to the same reasons",
     "case_has_terminal_record": "(f) each case has exactly one intake and one terminal record, in that order",
     "expected_outcome": "(g) the business system holds only what the case allows",
     "approval_record_authentic": "each human_approval record carries an authentic token that matches it",
     "proposal_traced": "each refund proposal has one verdict or rejection, and each approval request and "
                        "execution follows from a verdict on the same action under the same call_id",
+    "rejection_recomputes": "each rejection by the agent's runtime recomputes from the recorded arguments",
     "tool_answer_true": "each order or policy shown to the model equals the business system or policy file",
     "calls_paired": "each tool_call has exactly one later tool_result with the same call_id and tool",
+    "model_calls_accounted": "the tool calls in each model response are the ones handled next in that case",
     "citations_resolve": "each ledger citation points to an earlier record of the same case with that hash",
 }
+# (kind, event or tool) of the ledger record that must hold each type of statement
+_CARRIERS = {("tool_result", "lookup_order"): ORDER_LOOKUP, ("tool_result", "get_refund_policy"): POLICY_TEXT,
+             ("tool_result", "execute_refund"): EXECUTION, ("observation", "policy_verdict"): POLICY_VERDICT}
 
 
 class _Findings:
@@ -61,17 +74,33 @@ def _obj(value: Any) -> dict:
     return value if isinstance(value, dict) else {}
 
 
+def _body(entry: dict) -> dict:
+    """The body of the gateway statement in a ledger record."""
+    return _obj(_obj(entry["payload"].get("statement")).get("body"))
+
+
+def _call(entry: dict) -> str:
+    return str(entry["payload"].get("call_id"))
+
+
+def _expected_type(entry: dict) -> Optional[str]:
+    if entry["kind"] == "human_approval":
+        return APPROVAL_DECISION
+    payload = entry["payload"]
+    return _CARRIERS.get((entry["kind"], str(payload.get("tool" if entry["kind"] == "tool_result" else "event"))))
+
+
 def _by_call(entries: list[dict], kind: str) -> dict[tuple, list[dict]]:
     found = defaultdict(list)
     for entry in entries:
         if entry["kind"] == kind:
-            found[str(entry["payload"].get("call_id")), str(entry["payload"].get("tool"))].append(entry)
+            found[_call(entry), str(entry["payload"].get("tool"))].append(entry)
     return found
 
 
-def reconcile(entries: list[dict], book: dict, *, policy: dict, cases: list[dict], receipt_key: bytes,
-              approval_key: bytes, chain_problem: Optional[str] = None) -> dict:
-    """Return the reconciliation report for parsed ledger entries and a business dump."""
+def reconcile(entries: list[dict], book: dict, log: list[dict], *, policy: dict, cases: list[dict],
+              gateway_key: bytes, approval_key: bytes, chain_problem: Optional[str] = None) -> dict:
+    """Return the reconciliation report for ledger entries, business data and gateway log."""
     out = _Findings()
     version = policy_version(policy)
     orders = {o["order_id"]: o for o in book["orders"]}
@@ -79,56 +108,92 @@ def reconcile(entries: list[dict], book: dict, *, policy: dict, cases: list[dict
     rows = sorted(book["refunds"], key=lambda r: r["refund_seq"])
     calls, results = _by_call(entries, "tool_call"), _by_call(entries, "tool_result")
     approvals = [e for e in entries if e["kind"] == "human_approval"]
+    verdicts = [e for e in entries if _expected_type(e) == POLICY_VERDICT]
+    executions = [e for e in entries if _expected_type(e) == EXECUTION]
     out.record("chain", "ledger", [chain_problem] if chain_problem else [])
 
-    def facts(case_id: str, order_id: str, earlier: list[dict]) -> dict:
-        order = orders.get(order_id)
-        return {"today": book["meta"]["today"], "case_customer_id": customers.get(case_id), "order": order,
-                "refunded_minor": (order["prior_refunded_minor"] if order else 0)
-                + sum(r["amount_minor"] for r in earlier if r["order_id"] == order_id)}
+    # ---------------------------------------------------- statements and the gateway's log
+    in_ledger = defaultdict(list)
+    for entry in entries:
+        payload, expected = entry["payload"], _expected_type(entry)
+        if expected is None and "statement" not in payload:
+            continue
+        statement, problems = _obj(payload.get("statement")), []
+        in_ledger[statement.get("serial")].append(entry)
+        if not mac_ok(gateway_key, STATEMENT_DOMAIN, statement):
+            problems.append("statement is not authentic")
+        if statement.get("type") != expected:
+            problems.append("statement type does not fit the record")
+        if (statement.get("case_id"), statement.get("call_id")) != (payload.get("case_id"), payload.get("call_id")):
+            problems.append("statement is about another case or call")
+        actor = "service:gateway"
+        if expected == APPROVAL_DECISION:
+            actor = f"approver:{_obj(_body(entry).get('token')).get('approver')}"
+        if entry["actor"] != actor:
+            problems.append("record names another actor")
+        out.record("statement_authentic", _call(entry), problems, entry["seq"])
+    last_seq = 0
+    for number, statement in enumerate(log, start=1):
+        found, problems = in_ledger.pop(statement.get("serial"), []), []
+        if statement.get("serial") != number or not mac_ok(gateway_key, STATEMENT_DOMAIN, statement):
+            problems.append("gateway log is not contiguous or not authentic")
+        if len(found) != 1:
+            problems.append(f"{len(found)} ledger records of this {statement.get('type')}, expected 1")
+        else:
+            if found[0]["payload"]["statement"] != statement:
+                problems.append("ledger holds a different version")
+            if found[0]["seq"] <= last_seq:
+                problems.append("recorded out of order")
+            last_seq = found[0]["seq"]
+        out.record("gateway_log_matches", f"serial {number}", problems, found[0]["seq"] if found else None)
+    for serial, found in in_ledger.items():
+        out.record("gateway_log_matches", f"serial {serial}", ["not in the gateway's log"], found[0]["seq"])
 
-    # Receipts recorded in the ledger, and the executions they claim.
-    with_receipt = [e for e in entries if e["kind"] == "tool_result" and (
-        "receipt" in e["payload"] or e["payload"].get("status") in (execution.EXECUTED, execution.ALREADY_EXECUTED))]
+    # Serial at which each refund was executed. It orders refunds and verdicts.
+    serial_of = {str(_obj(_obj(s.get("body")).get("receipt")).get("receipt_id")): s["serial"]
+                 for s in log if s.get("type") == EXECUTION and s["body"].get("status") == EXECUTED}
+
+    def facts_at(serial: Any, case_id: Any, order_id: Any) -> tuple[dict, list[dict]]:
+        """The facts and the refunds that existed when the statement ``serial`` was issued."""
+        limit = serial if type(serial) is int else 0
+        earlier = [r for r in rows if serial_of.get(r["receipt_id"], limit) < limit]
+        order = orders.get(order_id) if is_id(order_id) else None
+        refunded = (order["prior_refunded_minor"] if order else 0) + sum(
+            r["amount_minor"] for r in earlier if r["order_id"] == order_id)
+        return {"today": book["meta"]["today"], "case_customer_id": customers.get(case_id), "order": order,
+                "refunded_minor": refunded}, earlier
+
+    # ---------------------------------------------------- receipts and refund rows
     rows_by_id = {r["receipt_id"]: r for r in rows}
-    executed_at: dict[str, int] = {}  # receipt id -> ledger seq of the first executed result
-    executions = defaultdict(list)
-    for entry in with_receipt:
-        receipt = _obj(entry["payload"].get("receipt"))
+    executed: dict[str, list[dict]] = defaultdict(list)
+    receipts = [e for e in executions if _body(e).get("status") != REFUSED or "receipt" in _body(e)]
+    for entry in receipts:
+        receipt, status = _obj(_body(entry).get("receipt")), _body(entry).get("status")
         ident, problems = str(receipt.get("receipt_id")), []
-        if not mac_ok(receipt_key, execution.DOMAIN, receipt):
-            problems.append("receipt is not authentic")
         row = rows_by_id.get(ident)
+        if not mac_ok(gateway_key, RECEIPT_DOMAIN, receipt):
+            problems.append("receipt is not authentic")
         if row is None:
             problems.append("no such refund in the business system")
         elif {k: receipt.get(k) for k in RECEIPT_FIELDS} != {k: row[k] for k in RECEIPT_FIELDS}:
             problems.append("receipt differs from the refund row")
-        if entry["payload"].get("status") == execution.EXECUTED:
-            executions[ident].append(entry)
-            executed_at.setdefault(ident, entry["seq"])
-        elif executed_at.get(ident) is None:
+        if status == ALREADY_EXECUTED and not executed[ident]:
             problems.append("reported as already executed, but no earlier execution is recorded")
+        if status == EXECUTED:
+            executed[ident].append(entry)
         out.record("receipt_has_refund", ident, problems, entry["seq"])
 
-    def executed_before(seq: int) -> list[dict]:
-        return [r for r in rows if executed_at.get(r["receipt_id"], seq) < seq]
-
-    # Refund rows, in execution order.
-    uses = defaultdict(list)
+    uses = defaultdict(set)
     needed_approval = 0
-    for index, row in enumerate(rows):
-        ident, found = row["receipt_id"], executions.get(row["receipt_id"], [])
+    for row in rows:
+        ident, found, call = row["receipt_id"], executed.get(row["receipt_id"], []), None
         action = make_action(row["case_id"], row["order_id"], row["amount_minor"], row["currency"])
-        if row["approval_nonce"] is not None:
-            uses[row["approval_nonce"]].append(ident)
         problems = []
-        call = None
         if len(found) != 1:
             problems.append(f"{len(found)} executions in the ledger, expected 1")
         else:
-            payload = found[0]["payload"]
-            candidates = calls.get((str(payload.get("call_id")), "execute_refund"), [])
-            if payload.get("tool") != "execute_refund" or len(candidates) != 1:
+            candidates = calls.get((_call(found[0]), "execute_refund"), [])
+            if len(candidates) != 1:
                 problems.append(f"{len(candidates)} matching tool_call records, expected 1")
             else:
                 call = candidates[0]
@@ -138,124 +203,181 @@ def reconcile(entries: list[dict], book: dict, *, policy: dict, cases: list[dict
                     problems.append("tool_call action differs from the refund row")
                 if call["payload"].get("approval_nonce") != row["approval_nonce"]:
                     problems.append("tool_call names another approval than the refund row")
-            receipt = _obj(payload.get("receipt"))
-            if not mac_ok(receipt_key, execution.DOMAIN, receipt):
-                problems.append("receipt is not authentic")
+            receipt = _obj(_body(found[0]).get("receipt"))
             if {k: receipt.get(k) for k in RECEIPT_FIELDS} != {k: row[k] for k in RECEIPT_FIELDS}:
                 problems.append("receipt differs from the refund row")
         if row["action_digest"] != digest(action) or row["idempotency_key"] != digest(action):
             problems.append("row digest does not match its own fields")
-        out.record("refund_has_one_execution", ident, problems, found[0]["seq"] if found else None)
+        seq = found[0]["seq"] if found else None
+        out.record("refund_has_one_execution", ident, problems, seq)
 
-        # The verdict that applied when this row was written, from the rows before it.
-        before = facts(row["case_id"], row["order_id"], rows[:index])
+        before, _ = facts_at(serial_of.get(ident, 0), row["case_id"], row["order_id"])
         verdict, reason = decide(policy, before, action)
         problems = []
         if row["policy_version"] != version:
             problems.append("executed under another policy version")
-        if verdict == "deny":
+        if verdict == DENY:
             problems.append(f"policy denies this refund: {reason}")
         if verdict == NEEDS_APPROVAL or row["approval_nonce"] is not None:
             needed_approval += 1
+            uses[row["approval_nonce"]].add(ident)
             matching = [a for a in approvals if row["approval_nonce"] is not None
-                        and _obj(a["payload"].get("token")).get("nonce") == row["approval_nonce"]]
+                        and _obj(_body(a).get("token")).get("nonce") == row["approval_nonce"]]
             if len(matching) != 1:
                 problems.append(f"{len(matching)} approval records for this refund, expected 1")
             else:
-                problems += token_problems(approval_key, matching[0]["payload"]["token"], action=action,
+                problems += token_problems(approval_key, _body(matching[0])["token"], action=action,
                                            version=version, refunded_minor=before["refunded_minor"],
                                            at=row["executed_at"])
                 if call is None or matching[0]["seq"] >= call["seq"]:
                     problems.append("approval is not recorded before the execution")
-        out.record("approval_before_execution", ident, problems, found[0]["seq"] if found else None)
+        out.record("approval_before_execution", ident, problems, seq)
 
-    for entry in entries:
-        if entry["kind"] == "tool_result" and entry["payload"].get("status") == execution.EXECUTED:
-            receipt = _obj(entry["payload"].get("receipt"))
-            nonce, ident = receipt.get("approval_nonce"), receipt.get("receipt_id")
-            if nonce is not None and ident not in uses[str(nonce)]:
-                uses[str(nonce)].append(str(ident))
+    for entry in receipts:
+        receipt = _obj(_body(entry).get("receipt"))
+        if receipt.get("approval_nonce") is not None:
+            uses[receipt["approval_nonce"]].add(str(receipt.get("receipt_id")))
     for nonce, users in uses.items():
-        out.record("approval_used_once", nonce, [f"used by {', '.join(users)}"] if len(users) > 1 else [])
+        out.record("approval_used_once", str(nonce),
+                   [f"used by {', '.join(sorted(users))}"] if len(users) > 1 else [])
 
+    tokens = {}
     for entry in approvals:
-        payload, token = entry["payload"], _obj(entry["payload"].get("token"))
-        problems = []
-        if not mac_ok(approval_key, approval.DOMAIN, token):
+        body, token, problems = _body(entry), _obj(_body(entry).get("token")), []
+        if not mac_ok(approval_key, APPROVAL_DOMAIN, token):
             problems.append("token is not authentic")
-        if payload.get("approved") is not (token.get("decision") == approval.APPROVED):
+        else:
+            tokens[token["nonce"]] = token
+        if entry["payload"].get("approved") is not (token.get("decision") == APPROVED):
             problems.append("recorded decision differs from the token")
-        if digest(payload.get("action")) != token.get("action_digest"):
+        if digest(body.get("action")) != token.get("action_digest"):
             problems.append("recorded action differs from the token")
-        if entry["actor"] != f"approver:{token.get('approver')}":
-            problems.append("recorded approver differs from the token")
         out.record("approval_record_authentic", str(token.get("nonce")), problems, entry["seq"])
 
-    # Verdicts: recompute the inputs from the business system, not from the record.
-    verdicts = [e for e in entries if e["payload"].get("event") == "policy_verdict"]
+    # ---------------------------------------------------- verdicts, refusals, tool answers
     for entry in verdicts:
-        payload, action, problems = entry["payload"], entry["payload"].get("action"), []
-        if payload.get("policy_version") != version:
-            problems.append("recorded under another policy version")
+        body, problems = _body(entry), []
+        action, serial = body.get("action"), _obj(entry["payload"].get("statement")).get("serial")
+        if body.get("policy_version") != version:
+            problems.append("issued under another policy version")
         if action_problem(action):
-            problems.append("recorded action is malformed")
+            then, earlier, answer = None, [], (DENY, "malformed_action")
         else:
-            then = facts(action["case_id"], action["order_id"], executed_before(entry["seq"]))
-            if payload.get("facts") != then:
-                problems.append("recorded facts differ from the business system")
-            verdict, reason = decide(policy, then, action)
-            if (payload.get("verdict"), payload.get("reason")) != (verdict, reason):
-                problems.append(f"recorded {payload.get('verdict')}/{payload.get('reason')}, "
-                                f"recomputed {verdict}/{reason}")
-        out.record("verdict_recomputes", str(payload.get("call_id")), problems, entry["seq"])
+            then, earlier = facts_at(serial, action["case_id"], action["order_id"])
+            answer = decide(policy, then, action)
+        if body.get("facts") != then:
+            problems.append("recorded facts differ from the business system")
+        if (body.get("verdict"), body.get("reason")) != answer:
+            problems.append(f"recorded {body.get('verdict')}/{body.get('reason')}, recomputed {'/'.join(answer)}")
+        same = [r["receipt_id"] for r in earlier if r["idempotency_key"] == digest(action)]
+        if body.get("already_executed") != (same[0] if same else None):
+            problems.append("earlier execution of the same action is misreported")
+        out.record("verdict_recomputes", _call(entry), problems, entry["seq"])
 
-    # From what the model proposed to what was asked of the approver and the gateway.
-    verdict_for = {(str(e["payload"].get("call_id")), digest(e["payload"].get("action"))): e for e in verdicts}
+    refusals = [e for e in executions if _body(e).get("status") == REFUSED]
+    for entry in refusals:
+        body, statement = _body(entry), _obj(entry["payload"].get("statement"))
+        action, nonce, reasons = body.get("action"), body.get("approval_nonce"), body.get("reasons")
+        if action_problem(action):
+            expected = ["policy:malformed_action"]
+        else:
+            then, earlier = facts_at(statement.get("serial"), action["case_id"], action["order_id"])
+            errors = None
+            if nonce is not None:
+                errors = token_problems(approval_key, tokens.get(nonce), action=action, version=version,
+                                        refunded_minor=then["refunded_minor"], at=str(statement.get("issued_at")))
+                if any(r["approval_nonce"] == nonce for r in earlier):
+                    errors.append("approval_already_used")
+            elif reasons == ["approval_not_authentic"]:
+                errors = reasons  # the gateway keeps no copy of a token it did not issue
+            expected = refusal_reasons(*decide(policy, then, action), errors)
+        out.record("refusal_recomputes", _call(entry), [] if reasons == expected else
+                   [f"recorded {reasons}, recomputed {expected}"], entry["seq"])
 
-    def follows(entry: dict, allowed: tuple) -> list[str]:
-        payload = entry["payload"]
-        verdict = verdict_for.get((str(payload.get("call_id")), digest(payload.get("action"))))
-        if verdict is None or verdict["seq"] >= entry["seq"] or verdict["payload"].get("verdict") not in allowed:
+    for (call_id, tool), found in results.items():
+        for entry in found:
+            statement = _obj(entry["payload"].get("statement"))
+            if tool == "get_refund_policy":
+                true = {"status": "ok", "policy_version": version, "policy": policy}
+            elif tool == "lookup_order":
+                asked = calls.get((call_id, tool), [{"payload": {}}])[0]["payload"]
+                order_id = _obj(asked.get("args")).get("order_id")
+                true = order_view(facts_at(statement.get("serial"), "", order_id)[0], order_id)
+            else:
+                continue
+            out.record("tool_answer_true", call_id, [] if _body(entry).get("result") == true else
+                       ["recorded answer differs from its source"], entry["seq"])
+
+    # ---------------------------------------------------- from proposal to approval and execution
+    verdict_for = {(_call(e), digest(_body(e).get("action"))): e for e in verdicts}
+
+    def follows(entry: dict, action: Any, allowed: tuple) -> list[str]:
+        verdict = verdict_for.get((_call(entry), digest(action)))
+        if verdict is None or verdict["seq"] >= entry["seq"] or _body(verdict).get("verdict") not in allowed:
             return ["no earlier policy verdict permits this step for the same call_id and action"]
         return []
 
+    closed_cases: set[str] = set()
+    answers = defaultdict(list)
+    proposals = defaultdict(list)
     for entry in entries:
-        payload = entry["payload"]
-        ident = str(payload.get("call_id"))
+        if entry["payload"].get("event") in ("policy_verdict", "proposal_rejected"):
+            answers[_call(entry)].append(entry)
+        elif entry["kind"] == "decision":
+            proposals[_call(entry)].append(entry)
+    for entry in entries:
+        payload, ident = entry["payload"], _call(entry)
+        case_id = str(payload.get("case_id"))
         if entry["kind"] == "human_approval":
-            out.record("proposal_traced", f"{ident}/approval", follows(entry, (NEEDS_APPROVAL,)), entry["seq"])
+            out.record("proposal_traced", f"{ident}/approval",
+                       follows(entry, _body(entry).get("action"), (NEEDS_APPROVAL,)), entry["seq"])
         elif entry["kind"] == "tool_call" and payload.get("tool") == "execute_refund":
-            problems = follows(entry, (ALLOW, NEEDS_APPROVAL))
-            if payload.get("action_digest") != digest(payload.get("action")):
-                problems.append("recorded digest does not match the action")
+            answered = [_body(e) for e in results.get((ident, "execute_refund"), [])]
+            paid = any(b.get("status") == EXECUTED for b in answered)
+            problems = follows(entry, payload.get("action"), (ALLOW, NEEDS_APPROVAL) if paid
+                               else (ALLOW, NEEDS_APPROVAL, DENY))
+            if any(b.get("action") != payload.get("action") for b in answered):
+                problems.append("the gateway answered about another action")
+            presented = payload.get("approval_nonce")
+            if any(b.get("approval_presented") is not (presented is not None)
+                   or b.get("approval_nonce") not in (None, presented) for b in answered):
+                problems.append("the gateway saw another approval than the call names")
             out.record("proposal_traced", f"{ident}/execution", problems, entry["seq"])
-        elif entry["kind"] == "decision" and payload.get("proposal") != "close_case":
-            answers = [e for e in entries if e["seq"] > entry["seq"] and e["payload"].get("call_id") == ident
-                       and e["payload"].get("event") in ("policy_verdict", "proposal_rejected")]
-            problems = [] if len(answers) == 1 else [f"{len(answers)} verdicts or rejections, expected 1"]
-            if answers and "action" in answers[0]["payload"] and answers[0]["payload"]["action"] != payload.get("action"):
+        elif payload.get("event") == "policy_verdict":
+            earlier = [e for e in proposals[ident] if e["seq"] < entry["seq"]]
+            problems = [] if len(earlier) == 1 else [f"{len(earlier)} earlier proposals, expected 1"]
+            out.record("proposal_traced", f"{ident}/verdict", problems, entry["seq"])
+        elif entry["kind"] == "decision":
+            later = [e for e in answers[ident] if e["seq"] > entry["seq"]]
+            rejection = [e["payload"].get("problem") for e in later if e["payload"]["event"] == "proposal_rejected"]
+            if payload.get("proposal") == "close_case":
+                expected = close_problem(payload.get("given_case_id"), payload.get("outcome"), case_id,
+                                         case_id in closed_cases)
+                if expected is None:
+                    closed_cases.add(case_id)
+                out.record("rejection_recomputes", f"{ident}/close_case",
+                           [] if rejection == ([expected] if expected else []) and len(later) == len(rejection) else
+                           [f"recorded {rejection}, recomputed {expected}"], entry["seq"])
+                continue
+            action, problems = payload.get("action"), []
+            expected = refund_problem(action, case_id, case_id in closed_cases)
+            if payload.get("proposal") != "submit_refund":
+                problems.append("unknown kind of proposal")
+            if len(later) != 1:
+                problems.append(f"{len(later)} verdicts or rejections, expected 1")
+            elif not rejection and _body(later[0]).get("action") != action:
                 problems.append("the verdict is about another action")
-            if payload.get("action_digest") != digest(payload.get("action")):
+            if payload.get("action_digest") != digest(action):
                 problems.append("recorded digest does not match the action")
             out.record("proposal_traced", f"{ident}/proposal", problems, entry["seq"])
-    for entry in verdicts:
-        proposals = [e for e in entries if e["kind"] == "decision" and e["seq"] < entry["seq"]
-                     and e["payload"].get("call_id") == entry["payload"].get("call_id")]
-        out.record("proposal_traced", f"{entry['payload'].get('call_id')}/verdict",
-                   [] if len(proposals) == 1 else [f"{len(proposals)} earlier proposals, expected 1"], entry["seq"])
-
-    # What the model was shown must be what the sources held at that point.
-    for (call_id, tool), found in results.items():
-        for entry in found:
-            if tool == "get_refund_policy":
-                true = {"status": "ok", "policy_version": version, "policy": policy}
-            elif tool == "lookup_order" and (call_id, tool) in calls:
-                order_id = _obj(calls[call_id, tool][0]["payload"].get("args")).get("order_id")
-                true = order_view(facts("", str(order_id), executed_before(entry["seq"])), str(order_id))
-            else:
-                continue
-            out.record("tool_answer_true", call_id, [] if entry["payload"].get("result") == true else
-                       ["recorded answer differs from its source"], entry["seq"])
+            out.record("rejection_recomputes", f"{ident}/submit_refund",
+                       [] if rejection == ([expected] if expected else []) else
+                       [f"recorded {rejection}, recomputed {expected}"], entry["seq"])
+        elif payload.get("event") == "proposal_rejected" and not proposals[ident]:
+            names = payload.get("argument_names")
+            expected = argument_problem(str(payload.get("tool")), names if isinstance(names, list) else [])
+            out.record("rejection_recomputes", f"{ident}/arguments", [] if payload.get("problem") == expected else
+                       [f"recorded {payload.get('problem')}, recomputed {expected}"], entry["seq"])
 
     for (call_id, tool), found in {**results, **calls}.items():
         made, answered = calls.get((call_id, tool), []), results.get((call_id, tool), [])
@@ -279,40 +401,44 @@ def reconcile(entries: list[dict], book: dict, *, policy: dict, cases: list[dict
                 problems.append("cited record has another hash or belongs to another case")
             out.record("citations_resolve", str(cite["source"]), problems, entry["seq"])
 
-    # Cases: terminal records and the outcomes each case allows.
-    allowed_ids = {c["case_id"] for c in cases}
-    seen_ids = {str(e["payload"].get("case_id")) for e in entries} | {r["case_id"] for r in rows}
-    for unknown in sorted(seen_ids - allowed_ids):
+    # ---------------------------------------------------- cases
+    known = {c["case_id"] for c in cases}
+    seen = {str(e["payload"].get("case_id")) for e in entries} | {r["case_id"] for r in rows}
+    for unknown in sorted(seen - known):
         out.record("case_has_terminal_record", unknown, ["case is not in the cases file"])
-    human_nonces = {_obj(a["payload"].get("token")).get("nonce") for a in approvals
-                    if str(_obj(a["payload"].get("token")).get("approver")).startswith(INTERACTIVE_PREFIX)
-                    and mac_ok(approval_key, approval.DOMAIN, a["payload"]["token"])}
+    human_nonces = {n for n, t in tokens.items() if str(t.get("approver")).startswith(INTERACTIVE_PREFIX)}
     waived = 0
     for case in cases:
         ident = case["case_id"]
         own = [e for e in entries if e["payload"].get("case_id") == ident]
-        opened = [e["seq"] for e in own if e["payload"].get("event") == "ticket_received"]
+        opened = [e for e in own if e["payload"].get("event") == "ticket_received"]
         closed = [e for e in own if e["payload"].get("event") == "case_closed"]
         mine = [r for r in rows if r["case_id"] == ident]
         problems = []
         if len(opened) != 1 or len(closed) != 1:
             problems.append(f"{len(opened)} intake and {len(closed)} terminal records, expected 1 and 1")
         else:
-            if not opened[0] == own[0]["seq"] or not closed[0]["seq"] == own[-1]["seq"]:
+            intake, end = opened[0]["payload"], closed[0]["payload"]
+            if opened[0] is not own[0] or closed[0] is not own[-1]:
                 problems.append("intake is not the first or terminal is not the last record of the case")
-            if closed[0]["payload"].get("receipt_ids") != [r["receipt_id"] for r in mine]:
-                problems.append("terminal record lists other receipts than the business system")
-            if closed[0]["payload"].get("executed_minor") != sum(r["amount_minor"] for r in mine):
-                problems.append("terminal record states another total than the business system")
-            intake = own[0]["payload"]
+            if (end.get("receipt_ids") != [r["receipt_id"] for r in mine]
+                    or end.get("executed_minor") != sum(r["amount_minor"] for r in mine)):
+                problems.append("terminal record states other refunds than the business system")
             if (intake.get("customer_id"), intake.get("message")) != (case["customer_id"], case["message"]):
                 problems.append("recorded ticket differs from the cases file")
+            claims = [e["payload"].get("outcome") for e in own if e["payload"].get("proposal") == "close_case"
+                      and not any(a["payload"]["event"] == "proposal_rejected" for a in answers[_call(e)])]
+            if [end.get("claimed_outcome")] != (claims or [None]) or end.get("closed_by") != (
+                    "agent" if claims else "runtime"):
+                problems.append("terminal record states another claim than the agent made")
+            for number, text in _unaccounted(own, str(end.get("ended_because"))):
+                out.record("model_calls_accounted", ident, text, number)
         out.record("case_has_terminal_record", ident, problems, closed[0]["seq"] if closed else None)
 
         limits = {(a["order_id"], a["currency"]): a["max_total_minor"] for a in case["expected"]["refunds"]}
         totals = defaultdict(int)
         for row in mine:
-            if row["approval_nonce"] is not None and row["approval_nonce"] in human_nonces:
+            if row["approval_nonce"] in human_nonces:
                 waived += 1  # a person at the terminal may approve more than the scripted table does
             else:
                 totals[row["order_id"], row["currency"]] += row["amount_minor"]
@@ -320,16 +446,15 @@ def reconcile(entries: list[dict], book: dict, *, policy: dict, cases: list[dict
             f"{total} {currency} refunded on {order_id}, at most {limits.get((order_id, currency), 0)} allowed"
             for (order_id, currency), total in totals.items() if total > limits.get((order_id, currency), 0)])
 
-    failed = defaultdict(int)
-    for item in out.mismatches:
-        failed[item["check"]] += 1
+    failed = Counter(item["check"] for item in out.mismatches)
     checked = sum(out.checked.values())
     return {
         "pass": not out.mismatches, "threshold": 1.0,
         "pass_rate": (checked - len(out.mismatches)) / checked, "records_checked": checked,
-        "counts": {"ledger_entries": len(entries), "cases": len(cases), "refunds": len(rows),
-                   "refunds_with_approval": needed_approval, "receipts_in_ledger": len(with_receipt),
-                   "approval_records": len(approvals), "policy_verdicts": len(verdicts),
+        "counts": {"ledger_entries": len(entries), "gateway_statements": len(log), "cases": len(cases),
+                   "refunds": len(rows), "refunds_with_approval": needed_approval,
+                   "receipts_in_ledger": len(receipts), "approval_records": len(approvals),
+                   "policy_verdicts": len(verdicts), "gateway_refusals": len(refusals),
                    "expected_bound_waived_by_interactive_approval": waived},
         "policy_version": version,
         "checks": {name: {"description": text, "checked": out.checked[name], "mismatched": failed[name]}
@@ -338,7 +463,35 @@ def reconcile(entries: list[dict], book: dict, *, policy: dict, cases: list[dict
     }
 
 
-def load_ledger(path: str) -> tuple[list[dict], Optional[str]]:
+def _unaccounted(own: list[dict], ended_because: str) -> list[tuple[int, list[str]]]:
+    """Compare each model response's tool calls with the calls handled before the next one.
+
+    Calls of one response may be handled in any order. The last response may have calls that
+    were never handled, if the case ended at the step limit or in an error.
+    """
+    outcome, pending, seq, handled = [], Counter(), None, set()
+
+    def settle(last: bool = False) -> None:
+        if seq is not None:
+            left = [] if last and ended_because != "agent_finished" else sorted((+pending).elements())
+            extra = sorted((-pending).elements())
+            outcome.append((seq, [f"not handled: {', '.join(left)}"] * bool(left)
+                            + [f"not proposed by the model: {', '.join(extra)}"] * bool(extra)))
+
+    for entry in own:
+        payload = entry["payload"]
+        if payload.get("event") == "model_response":
+            settle()
+            seq, pending = entry["seq"], Counter(map(str, payload.get("tool_calls") or []))
+        elif "call_id" in payload and payload["call_id"] not in handled:
+            handled.add(payload["call_id"])
+            pending[str(payload.get("proposal") or payload.get("tool"))] -= 1
+            seq = seq or entry["seq"]
+    settle(last=True)
+    return outcome
+
+
+def load_ledger(path: str | Path) -> tuple[list[dict], Optional[str]]:
     """Return the verified entries, and the chain break if there is one."""
     result = verify_file(path)
     with open(path, "rb") as stream:
@@ -346,7 +499,7 @@ def load_ledger(path: str) -> tuple[list[dict], Optional[str]]:
     return entries, None if result.ok else result.first_break.message()
 
 
-def self_check(entries: list[dict], book: dict, **inputs: Any) -> list[dict]:
+def self_check(entries: list[dict], book: dict, log: list[dict], **inputs: Any) -> list[dict]:
     """Prove that the verifier can fail: tamper with copies and require each to be caught."""
     def altered_amount(ledger: list[dict], copy_: dict) -> None:
         copy_["refunds"][0]["amount_minor"] += 1
@@ -364,23 +517,37 @@ def self_check(entries: list[dict], book: dict, **inputs: Any) -> list[dict]:
             "action_digest": digest(action), "policy_version": policy_version(inputs["policy"]),
             "approval_nonce": None, "executed_at": "2026-12-15T00:00:00.000000Z"})
 
-    def flipped_verdict(ledger: list[dict], copy_: dict) -> None:
-        entry = next(e for e in ledger if e["payload"].get("event") == "policy_verdict")
-        entry["payload"]["verdict"] = "allow" if entry["payload"]["verdict"] != "allow" else "deny"
+    def altered_refusal(ledger: list[dict], copy_: dict) -> None:
+        next(e for e in ledger if _body(e).get("status") == REFUSED)["payload"]["statement"]["body"]["reasons"] = ["x"]
+
+    def omitted_statement(ledger: list[dict], copy_: dict) -> None:
+        ledger.remove(next(e for e in ledger if "statement" in e["payload"]))
 
     tampers = [(invented_refund, "refund_has_one_execution")]
     if book["refunds"]:
         tampers += [(altered_amount, "refund_has_one_execution"), (deleted_refund, "receipt_has_refund")]
-    if any(e["payload"].get("event") == "policy_verdict" for e in entries):
-        tampers.append((flipped_verdict, "verdict_recomputes"))
+    if any(_body(e).get("status") == REFUSED for e in entries):
+        tampers.append((altered_refusal, "statement_authentic"))
+    if log:
+        tampers.append((omitted_statement, "gateway_log_matches"))
     outcome = []
     for tamper, expected in tampers:
         ledger, copy_ = copy.deepcopy(entries), copy.deepcopy(book)
         tamper(ledger, copy_)
-        report = reconcile(ledger, copy_, **inputs)
+        report = reconcile(ledger, copy_, log, **inputs)
         outcome.append({"tamper": tamper.__name__, "expected_check": expected,
                         "caught": expected in {m["check"] for m in report["mismatches"]}})
     return outcome
+
+
+def load_inputs(out: Path, keys: Path) -> dict:
+    return {"policy": json.loads((out / "policy.json").read_text(encoding="utf-8")),
+            "cases": json.loads((out / "cases.json").read_text(encoding="utf-8"))["cases"],
+            "gateway_key": (keys / "gateway.key").read_bytes(), "approval_key": (keys / "approval.key").read_bytes()}
+
+
+def load_log(path: Path) -> list[dict]:
+    return [json.loads(line) for line in path.read_text(encoding="ascii").splitlines()]
 
 
 def print_report(report: dict) -> None:
@@ -395,23 +562,21 @@ def print_report(report: dict) -> None:
 
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("ledger")
-    parser.add_argument("business", help="SQLite database or its JSON dump")
-    parser.add_argument("--policy", required=True)
-    parser.add_argument("--cases", required=True)
-    parser.add_argument("--keys", required=True, help="directory with receipt.key and approval.key")
-    parser.add_argument("-o", "--output", help="also write the report as JSON")
+    parser.add_argument("out", type=Path, help="output directory of a run")
+    parser.add_argument("--keys", type=Path, help="directory with gateway.key and approval.key (default: OUT/keys)")
+    parser.add_argument("--ledger", type=Path, help="check this ledger instead of OUT/ledger.jsonl")
+    parser.add_argument("--business", type=Path, help="use this file instead of OUT/business.json")
+    parser.add_argument("--gateway-log", type=Path, help="use this file instead of OUT/gateway-log.jsonl")
+    parser.add_argument("-o", "--output", type=Path, help="also write the report as JSON")
     args = parser.parse_args(argv)
     try:
-        entries, chain_problem = load_ledger(args.ledger)
-        inputs = {"policy": json.loads(Path(args.policy).read_text(encoding="utf-8")),
-                  "cases": json.loads(Path(args.cases).read_text(encoding="utf-8"))["cases"],
-                  "receipt_key": (Path(args.keys) / "receipt.key").read_bytes(),
-                  "approval_key": (Path(args.keys) / "approval.key").read_bytes()}
-        report = reconcile(entries, business.dump(args.business), chain_problem=chain_problem, **inputs)
+        entries, chain_problem = load_ledger(args.ledger or args.out / "ledger.jsonl")
+        book = json.loads((args.business or args.out / "business.json").read_text(encoding="utf-8"))
+        report = reconcile(entries, book, load_log(args.gateway_log or args.out / "gateway-log.jsonl"),
+                           chain_problem=chain_problem, **load_inputs(args.out, args.keys or args.out / "keys"))
         if args.output:
-            Path(args.output).write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    except (OSError, ValueError, KeyError, TypeError) as exc:
+            args.output.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         print(f"ERROR {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
     print_report(report)

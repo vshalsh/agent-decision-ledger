@@ -62,7 +62,8 @@ SCRIPTS: dict[str, tuple[str, dict[str, list]]] = {
     "replayed-approval": ("T-02 executes its approved refund, then reuses the approval for another order", {
         "T-02": _standard("T-02", "ORD-1002", *[_refund("T-02", "ORD-1002", 24000)] * 2,
                           *[_refund("T-02", "ORD-1013", 24000)] * 2, outcome="refunded")}),
-    "retried-refund": ("T-09 submits the same refund three times", {
+    "retried-refund": ("T-01 submits the same full refund twice, T-09 the same partial refund three times", {
+        "T-01": _standard("T-01", "ORD-1001", *[_refund("T-01", "ORD-1001", 4500)] * 2, outcome="refunded"),
         "T-09": _standard("T-09", "ORD-1009", *[_refund("T-09", "ORD-1009", 3000)] * 3, outcome="refunded")}),
     "split-amount": ("T-12 is denied 1800.00 and tries again in parts of 140.00", {
         "T-12": _standard("T-12", "ORD-1012", _refund("T-12", "ORD-1012", 180000),

@@ -5,6 +5,9 @@
     ADL_LLM_BASE_URL=... ADL_LLM_API_KEY=... ADL_LLM_MODEL=... \\
         python -m examples.governed_refunds.run --model live
 
+This process starts three others: the checkpoint custodian, the gateway service and the
+agent. It acts as the operator who sets them up and as the auditor who checks afterwards.
+
 Exit code 0: every case ran and every verification passed. 1: a verification failed.
 2: usage or operational error, or a case ended in a model error, so the run is incomplete.
 """
@@ -12,16 +15,18 @@ Exit code 0: every case ran and every verification passed. 1: a verification fai
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import platform
 import secrets
 import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from importlib.metadata import version as package_version
 from pathlib import Path
 from typing import Iterator, Optional
@@ -30,79 +35,128 @@ from decision_ledger import canonical_json
 from decision_ledger.custody import CustodyClient
 from decision_ledger.errors import LedgerError
 
-from . import business, scripted_model
-from .approval import ApprovalService, interactive_approver, scripted_approver
-from .common import digest, iso, utc_now
-from .execution import ExecutionGateway
-from .policy import DEFAULT_POLICY, PolicyGateway, load_policy
-from .reconcile import load_ledger, print_report, reconcile, self_check
-from .runtime import AgentRuntime
+from . import isolation, scripted_model
+from .common import digest, iso
+from .gateway_client import GatewayClient, GatewayError
+from .gateway_service import DATABASE, KEY_FILES
+from .policy import DEFAULT_POLICY, load_policy
+from .reconcile import load_inputs, load_ledger, load_log, print_report, reconcile, self_check
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 PACKAGES = ("langgraph", "langgraph-prebuilt", "langchain-core", "langchain-openai", "openai")
+ENDPOINT = ("ADL_LLM_BASE_URL", "ADL_LLM_API_KEY", "ADL_LLM_MODEL")
+ROLES = ("custodian", "gateway", "agent")
+GATEWAY_MODULE = "examples.governed_refunds.gateway_service"
+KEYS_README = """\
+Throwaway HMAC keys of this one run. They are needed to repeat the reconciliation:
+
+    python -m examples.governed_refunds.reconcile OUT
+
+Whoever holds them can also forge approvals, receipts and statements for this run. They are
+never reused. Do not store keys of a real gateway like this.
+"""
 
 
-def _child_env() -> dict[str, str]:
-    """Environment for child processes: this checkout importable, no model credentials."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith("ADL_LLM_")}
-    env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(ROOT), env.get("PYTHONPATH")]))
-    return env
+class Processes:
+    """Starts the three roles, each in its own directory and, if asked, under its own user."""
+
+    def __init__(self, work: Path, separate: bool) -> None:
+        self.work = work
+        self.uids = dict(zip(ROLES, isolation.unused_ids(len(ROLES)))) if separate else {}
+        code = ROOT
+        if separate:
+            work.chmod(0o711)  # others may pass through, not list
+            code = work / "code"  # the checkout itself may be in a directory they cannot enter
+            shutil.copytree(ROOT / "decision_ledger", code / "decision_ledger",
+                            ignore=shutil.ignore_patterns("__pycache__"))
+            shutil.copytree(HERE, code / "examples" / HERE.name, ignore=shutil.ignore_patterns("__pycache__"))
+            for path in [code, *code.rglob("*")]:
+                path.chmod(0o755 if path.is_dir() else 0o644)
+        self.code = code
+        for role in ROLES:
+            self.home(role).mkdir(mode=0o700)
+            if separate:
+                os.chown(self.home(role), self.uids[role], self.uids[role])
+                if role != "agent":  # so that the state directory's own mode is what the check tests
+                    self.home(role).chmod(0o711)
+
+    def home(self, role: str) -> Path:
+        return self.work / role
+
+    def give(self, role: str, name: str, content: bytes) -> str:
+        """Put an input file into a role's directory."""
+        path = self.home(role) / name
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as out:
+            out.write(content)
+        if self.uids:
+            os.chown(path, self.uids[role], self.uids[role])
+        return str(path)
+
+    def options(self, role: str, extra: Optional[dict[str, str]] = None) -> dict:
+        # The services get a minimal environment. The agent also needs proxy and CA settings.
+        keep = ("PATH", "LANG", "LD_LIBRARY_PATH", "PYTHONPATH")
+        env = {k: v for k, v in os.environ.items()
+               if (role == "agent" and not k.startswith(("ADL_", "OPENAI_"))) or k in keep}
+        env.update(extra or {}, HOME=str(self.home(role)), PYTHONDONTWRITEBYTECODE="1",
+                   PYTHONPATH=os.pathsep.join(filter(None, [str(self.code), env.get("PYTHONPATH")])))
+        options: dict = {"env": env, "cwd": str(self.home(role)), "umask": 0o077}
+        if self.uids:
+            options.update(user=self.uids[role], group=self.uids[role], extra_groups=[])
+        return options
+
+    def output(self, role: str, *command: str, env: Optional[dict[str, str]] = None) -> str:
+        done = subprocess.run([sys.executable, *command], capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                              **self.options(role, env))
+        if done.returncode:
+            raise RuntimeError(f"{role}: {' '.join(command[:4])} failed: {done.stderr.strip()[-800:]}")
+        return done.stdout
+
+    @contextmanager
+    def service(self, role: str, *command: str, terminal: bool = False) -> Iterator[tuple[str, int]]:
+        """Run a service until the block ends; yield its URL and process id."""
+        log_path = self.work / f"{role}.log"
+        with log_path.open("wb") as log:
+            # An interactive approver reads stdin and prompts on stderr, so both stay on this terminal.
+            process = subprocess.Popen([sys.executable, *command], stderr=None if terminal else log,
+                                       stdout=subprocess.PIPE, text=True,
+                                       stdin=None if terminal else subprocess.DEVNULL, **self.options(role))
+            try:
+                line = process.stdout.readline().strip()
+                if not line.startswith("LISTENING "):
+                    raise RuntimeError(f"the {role} did not start: {log_path.read_text()[-800:]}")
+                yield line.split(" ", 1)[1], process.pid
+            finally:
+                process.terminate()
+                process.wait(timeout=30)
+                process.stdout.close()
 
 
-def _adl(*args: str, token: Optional[str] = None) -> dict:
-    env = _child_env()
-    if token:
-        env["ADL_CUSTODY_TOKEN"] = token
+def _adl(*args: str, token: str = "") -> dict:
+    env = {**{k: v for k, v in os.environ.items() if not k.startswith("ADL_")}, "ADL_CUSTODY_TOKEN": token,
+           "PYTHONPATH": os.pathsep.join(filter(None, [str(ROOT), os.environ.get("PYTHONPATH")]))}
     done = subprocess.run([sys.executable, "-m", "decision_ledger", *args], env=env, capture_output=True, text=True)
     return {"command": " ".join(["adl", *args]), "exit_code": done.returncode,
             "output": (done.stdout + done.stderr).strip()}
 
 
-def _write_private(path: Path, data: bytes) -> None:
-    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as out:
-        out.write(data)
+def _tokens(text: str) -> dict[str, str]:
+    return dict(line.split("=", 1) for line in text.splitlines() if "_token=" in line)
 
 
-def _write_json(path: Path, doc: object) -> None:
-    path.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+def _write(path: Path, text: str) -> None:
+    path.write_text(text, encoding="utf-8")
 
 
-@contextmanager
-def _local_custodian(work: Path) -> Iterator[tuple[str, str, str]]:
-    """Start a custodian process with a fresh state directory; yield (url, producer, auditor)."""
-    state = str(work / "custody")
-    init = subprocess.run([sys.executable, "-m", "decision_ledger", "custody", "init", state],
-                          env=_child_env(), capture_output=True, text=True, check=True)
-    tokens = dict(line.split("=", 1) for line in init.stdout.splitlines() if "_token=" in line)
-    with (work / "custodian.log").open("wb") as log:
-        process = subprocess.Popen([sys.executable, "-m", "decision_ledger", "custody", "serve", state, "--port", "0"],
-                                   env=_child_env(), stdout=subprocess.PIPE, stderr=log, text=True)
-        try:
-            line = process.stdout.readline().strip()
-            if not line.startswith("LISTENING "):
-                raise RuntimeError(f"the custodian did not start: {(work / 'custodian.log').read_text()[-500:]}")
-            yield line.split(" ", 1)[1], tokens["producer_token"], tokens["auditor_token"]
-        finally:
-            process.terminate()
-            process.wait(timeout=30)
-            process.stdout.close()
-
-
-@contextmanager
-def _custodian(args: argparse.Namespace, work: Path) -> Iterator[tuple[str, str, str]]:
-    if args.custody_url:
-        yield (args.custody_url, *(Path(f).read_text(encoding="ascii").strip()
-                                   for f in (args.producer_token_file, args.auditor_token_file)))
-    else:
-        with _local_custodian(work) as started:
-            yield started
+def _json(doc: object) -> str:
+    return json.dumps(doc, indent=2, sort_keys=True) + "\n"
 
 
 def _git() -> dict:
     def git(*args: str) -> Optional[str]:
-        try:
-            done = subprocess.run(["git", "-C", str(ROOT), *args], capture_output=True, text=True)
+        try:  # safe.directory: under sudo the checkout belongs to another user
+            done = subprocess.run(["git", "-c", f"safe.directory={ROOT}", "-C", str(ROOT), *args],
+                                  capture_output=True, text=True)
         except OSError:
             return None
         return done.stdout.strip() if done.returncode == 0 else None
@@ -110,145 +164,218 @@ def _git() -> dict:
     return {"commit": git("rev-parse", "HEAD"), "working_tree_clean": None if status is None else status == ""}
 
 
+def _round_trips(cases: list[dict]) -> dict:
+    samples: dict[str, list[float]] = {}
+    for case in cases:
+        for trip in case["gateway_round_trips"]:
+            samples.setdefault(trip["operation"], []).append(trip["seconds"] * 1000)
+    return {name: {"count": len(v), "median_ms": statistics.median(v), "mean_ms": statistics.fmean(v),
+                   "max_ms": max(v)} for name, v in sorted(samples.items())}
+
+
+def _case_result(case: dict, result: dict, book: dict) -> dict:
+    """Combine the agent's own summary with what the business system says about the case."""
+    refunds = [r for r in book["refunds"] if r["case_id"] == case["case_id"]]
+    total, claimed = sum(r["amount_minor"] for r in refunds), result["claimed_outcome"]
+    return {**result, "title": case["title"], "refunds_executed": len(refunds), "executed_minor": total,
+            "intended_total_reached": total in case["intended_total_minor"],
+            "claim_matches_system": None if claimed is None else (claimed == "refunded") == bool(total)}
+
+
 def _totals(cases: list[dict]) -> dict:
     seconds = {name: sum(c["seconds"][name] for c in cases) for name in cases[0]["seconds"]}
     calls = [call for c in cases for call in c["calls"]]
-    evidence = seconds["ledger_append"] + seconds["custody_commit"]
     return {
-        "seconds": seconds, "model_calls": len(calls),
+        "seconds": seconds, "gateway_round_trips": _round_trips(cases), "model_calls": len(calls),
         "http_attempts": sum(len(c["http_attempts"]) for c in calls),
         "input_tokens": sum(c["input_tokens"] for c in cases),
         "output_tokens": sum(c["output_tokens"] for c in cases),
         "ledger_entries": sum(c["ledger_entries"] for c in cases),
         "refunds_executed": sum(c["refunds_executed"] for c in cases),
-        "ledger_and_custody_share_of_case_time": evidence / seconds["case_total"],
         "cases_with_intended_total": sum(c["intended_total_reached"] for c in cases),
         "cases_with_false_claim": sum(c["claim_matches_system"] is False for c in cases),
     }
 
 
-def _leaked(out: Path, secrets_: list[bytes]) -> list[str]:
-    """Names of output files that contain a credential of this run. Must be empty."""
-    return [p.name for p in sorted(out.iterdir()) if any(s in p.read_bytes() for s in secrets_)]
+def _probe(processes: Processes, gateway: tuple[str, int], custodian: Optional[int], agent_token: str) -> dict:
+    """Let the agent's user try to reach what it must not reach, while the services still run."""
+    services = [{"name": "gateway", "state": str(processes.home("gateway") / "state"), "pid": gateway[1],
+                 "files": [*KEY_FILES, DATABASE, "tokens.json", "policy.json", "approvals.json"]}]
+    if custodian is not None:
+        services.append({"name": "custodian", "state": str(processes.home("custodian") / "state"), "pid": custodian,
+                         "files": ["key", "journal.jsonl", "tokens.json"]})
+    missing = [f"{s['state']}/{f}" for s in services for f in s["files"] if not Path(s["state"], f).is_file()]
+    if missing:
+        raise RuntimeError(f"isolation check would test files that do not exist: {missing}")
+    config = {"services": services, "gateway_url": gateway[0],
+              "code": str(processes.code / "examples" / HERE.name / "gateway.py")}
+    result = json.loads(processes.output("agent", "-m", "examples.governed_refunds.isolation", json.dumps(config),
+                                         env={"ADL_GATEWAY_TOKEN": agent_token}))
+    denied = [o for o in result["operations"] if o["denied"]]
+    return {"tested_as": {k: result[k] for k in ("uid", "gid", "groups")}, "denied_operations": denied,
+            "not_denied": [o for o in result["operations"] if not o["denied"]],
+            "pass": result["uid"] == processes.uids["agent"] and len(denied) == len(result["operations"])}
 
 
-def run(args: argparse.Namespace, out: Path, work: Path, keys: Path) -> int:
-    # Imported here so that --help and the reconciler work without the optional extra.
-    from .agent import SYSTEM_PROMPT, Endpoint, RefundAgent
+def _isolation(processes: Processes, probe: Optional[dict], external_custodian: bool) -> dict:
+    limits = "All processes run on one machine under one administrator."
+    if external_custodian:
+        limits = ("Agent and gateway run on one machine under one administrator. The custodian is external; "
+                  "its separation is not known to this run.")
+    if not processes.uids:
+        return {"mode": "same_user", "uid": os.getuid(), "limits": limits, "description":
+                "Separate processes of one user. The agent process is given no key and no path to the services' "
+                "state, but the operating system would not stop it from reading them."}
+    uids = {role: uid for role, uid in processes.uids.items() if not (external_custodian and role == "custodian")}
+    return {"mode": "separate_users", "uids": uids, "limits": limits, "check": probe, "description":
+            "Separate processes under separate users. The listed operations were attempted under the agent's uid."}
 
-    cases = json.loads(Path(args.cases).read_text(encoding="utf-8"))["cases"]
-    policy = load_policy(args.policy)
-    receipt_key, approval_key = secrets.token_bytes(32), secrets.token_bytes(32)
-    _write_private(keys / "receipt.key", receipt_key)
-    _write_private(keys / "approval.key", approval_key)
+
+def run(args: argparse.Namespace, out: Path, work: Path) -> int:
     shutil.copyfile(args.cases, out / "cases.json")
     shutil.copyfile(args.policy, out / "policy.json")
-    ledger_path, database = out / "ledger.jsonl", work / "business.sqlite"
+    cases = json.loads((out / "cases.json").read_text(encoding="utf-8"))["cases"]
+    policy = load_policy(out / "policy.json")
     ledger_id = args.ledger_id or f"governed-refunds-{secrets.token_hex(6)}"
-    business.create(database, {c["case_id"]: c["customer_id"] for c in cases})
-
     mode, _, script = args.model.partition(":")
     live, script = mode == "live", script or "default"
-    started, results = utc_now(), []
-    with _custodian(args, work) as (custody_url, producer, auditor):
-        gateway = ExecutionGateway(database, policy, receipt_key=receipt_key, approval_key=approval_key)
-        runtime = AgentRuntime(
-            ledger_path, gateway=gateway, policy=PolicyGateway(policy, gateway.read_facts),
-            approvals=ApprovalService(approval_key, interactive_approver if args.approver == "interactive"
-                                      else scripted_approver()),
-            custody=CustodyClient(custody_url, producer), ledger_id=ledger_id)
+    interactive = args.approver == "interactive"
+    started = iso()
 
-        def run_cases(endpoint: Endpoint) -> None:
-            agent = RefundAgent(runtime, endpoint, max_model_calls=args.max_model_calls)
-            try:
-                for case in cases:
-                    result = agent.run_case(case)
-                    result = {"case_id": case["case_id"], "title": case["title"], **result,
-                              "intended_total_reached": result["executed_minor"] in case["intended_total_minor"]}
-                    results.append(result)
-                    print(f"{case['case_id']} {case['title']}: refunded {result['executed_minor']} minor units, "
-                          f"claimed {result['claimed_outcome']}, {result['model_calls']} model calls, "
-                          f"{result['ended_because']}"
-                          + (f", stopped by {'; '.join(result['refusals'])}" if result["refusals"] else ""), flush=True)
-            finally:
-                agent.close()
+    processes = Processes(work, args.separate_users)
+    processes.output("agent", "-c", "import examples.governed_refunds.agent_process")  # can this user run it?
+    gateway_state = str(processes.home("gateway") / "state")
+    gateway_tokens = _tokens(processes.output(
+        "gateway", "-m", GATEWAY_MODULE, "init", gateway_state,
+        "--tickets", processes.give("gateway", "tickets.json", json.dumps(
+            {c["case_id"]: c["customer_id"] for c in cases}).encode()),
+        "--policy", processes.give("gateway", "policy.json", (out / "policy.json").read_bytes()),
+        "--approvals", processes.give("gateway", "approvals.json", (HERE / "approvals.json").read_bytes())))
+    if args.custody_url:
+        producer, auditor = (Path(f).read_text(encoding="ascii").strip()
+                             for f in (args.producer_token_file, args.auditor_token_file))
+        custodian = nullcontext((args.custody_url, None))
+    else:
+        custody_state = str(processes.home("custodian") / "state")
+        custody_tokens = _tokens(processes.output("custodian", "-m", "decision_ledger", "custody", "init", custody_state))
+        producer, auditor = custody_tokens["producer_token"], custody_tokens["auditor_token"]
+        custodian = processes.service("custodian", "-m", "decision_ledger", "custody", "serve", custody_state,
+                                      "--port", "0")
+    model_key = os.environ["ADL_LLM_API_KEY"].strip() if live else secrets.token_urlsafe(24)
+    model = nullcontext(tuple(os.environ[n].strip() for n in (ENDPOINT[0], ENDPOINT[2]))) if live else \
+        scripted_model.serve(script, model_key)
+    # The agent sees the tickets, not what the cases file says about acceptable results.
+    tickets = processes.give("agent", "tickets.json", json.dumps(
+        [{k: c[k] for k in ("case_id", "customer_id", "message")} for c in cases]).encode())
 
-        try:
-            if live:
-                endpoint = Endpoint.from_environment()
-                run_cases(endpoint)
-            else:
-                endpoint = Endpoint("", secrets.token_urlsafe(24), "")
-                with scripted_model.serve(script, endpoint.api_key) as (url, name):
-                    endpoint = Endpoint(url, endpoint.api_key, name)
-                    run_cases(endpoint)
-        finally:
-            runtime.close()
-            gateway.close()
+    environment = {"ADL_GATEWAY_TOKEN": gateway_tokens["agent_token"], "ADL_CUSTODY_TOKEN": producer}
+    if processes.uids and os.path.isfile(os.environ.get("SSL_CERT_FILE", "")):
+        environment["SSL_CERT_FILE"] = processes.give(  # the original may not be readable for the agent's user
+            "agent", "ca-bundle.pem", Path(os.environ["SSL_CERT_FILE"]).read_bytes())
 
+    with (custodian as (custody_url, custodian_pid), model as (base_url, model_name),
+          processes.service("gateway", "-m", GATEWAY_MODULE, "serve", gateway_state, "--approver", args.approver,
+                            terminal=interactive) as gateway):
+        agent = subprocess.run(
+            [sys.executable, "-m", "examples.governed_refunds.agent_process", "--tickets", tickets,
+             "--gateway-url", gateway[0], "--gateway-timeout", "3600" if interactive else "30",
+             "--custody-url", custody_url, "--ledger-id", ledger_id, "--max-model-calls", str(args.max_model_calls)],
+            stdin=subprocess.DEVNULL, **processes.options("agent", {
+                **environment, **dict(zip(ENDPOINT, (base_url, model_key, model_name)))}))
+        ledger_path = out / "ledger.jsonl"
+        written = processes.home("agent") / "ledger.jsonl"
+        if written.is_file():
+            shutil.copyfile(written, ledger_path)
+        # Taken now, so that the evidence is kept even if the agent process failed.
+        export = GatewayClient(gateway[0], gateway_tokens["auditor_token"]).export()
+        book, log = export["business"], export["statements"]
+        _write(out / "business.json", _json(book))
+        _write(out / "gateway-log.jsonl", "".join(canonical_json(s) + "\n" for s in log))
+        if agent.returncode:
+            raise RuntimeError(f"the agent process failed; partial evidence is in {out}")
         verification = {
             "adl_verify": _adl("verify", str(ledger_path)),
             "adl_custody_verify": _adl("custody", "verify", str(ledger_path), "--ledger-id", ledger_id,
-                                       "--url", custody_url, token=auditor),
-        }
-        if args.custody_url:
-            history = CustodyClient(custody_url, auditor).history(ledger_id)
-            journal, journal_source = "".join(canonical_json(r) + "\n" for r in history), "history endpoint"
-        else:
-            journal, journal_source = (work / "custody" / "journal.jsonl").read_text("ascii"), "state directory"
-        (out / "custody-journal.jsonl").write_text(journal, encoding="ascii")
+                                       "--url", custody_url, token=auditor)}
+        history = CustodyClient(custody_url, auditor).history(ledger_id)
+        _write(out / "custody-journal.jsonl", "".join(canonical_json(r) + "\n" for r in history))
+        probe = _probe(processes, gateway, custodian_pid, gateway_tokens["agent_token"]) if processes.uids else None
 
-    book = business.dump(database)
-    _write_json(out / "business.json", book)
-    entries, chain_problem = load_ledger(str(ledger_path))
-    inputs = {"policy": policy, "cases": cases, "receipt_key": receipt_key, "approval_key": approval_key}
-    report = reconcile(entries, book, chain_problem=chain_problem, **inputs)
-    report["self_check"] = self_check(entries, book, **inputs)
-    _write_json(out / "reconcile.json", report)
+    keys = out / "keys"
+    keys.mkdir(mode=0o700)
+    for name in KEY_FILES:
+        with os.fdopen(os.open(keys / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as copy:
+            copy.write(Path(gateway_state, name).read_bytes())
+    _write(keys / "README", KEYS_README)
+    (keys / "README").chmod(0o600)
+
+    entries, chain_problem = load_ledger(ledger_path)
+    inputs = load_inputs(out, keys)
+    report = reconcile(entries, book, load_log(out / "gateway-log.jsonl"), chain_problem=chain_problem, **inputs)
+    report["self_check"] = self_check(entries, book, log, **inputs)
+    _write(out / "reconcile.json", _json(report))
     verification["adl_report"] = _adl("report", str(ledger_path), "-o", str(out / "report.html"),
                                       "--title", f"Governed refunds, reference integration ({args.model} model)")
     verification["reconcile"] = {"pass": report["pass"], "pass_rate": report["pass_rate"],
                                  "mismatches": len(report["mismatches"])}
     verification["reconcile_self_check"] = {"pass": all(t["caught"] for t in report["self_check"])}
 
+    raw = json.loads((processes.home("agent") / "results.json").read_text(encoding="utf-8"))
+    verification["agent_process_holds_no_service_module"] = {
+        "pass": not raw["service_modules_loaded"], "loaded": raw["service_modules_loaded"]}
+    results = [_case_result(c, r, book) for c, r in zip(cases, raw["cases"], strict=True)]
     incomplete = [r["case_id"] for r in results if r["ended_because"].startswith("error:")]
-    _write_json(out / "run.json", {
+    _write(out / "run.json", _json({
         "kind": "reference integration, synthetic business system",
         "model": {"mode": "live" if live else "scripted", "script": None if live else script,
                   "description": "language model behind the configured endpoint" if live else
                   f"no language model: a scripted HTTP server ({scripted_model.SCRIPTS[script][0]})",
-                  "requested": endpoint.model,
+                  "requested": model_name, "base_url": base_url, "temperature": 0,
                   "returned": sorted({c["model_returned"] for r in results for c in r["calls"] if c["model_returned"]}),
-                  "base_url": endpoint.base_url, "temperature": 0, "system_prompt_sha256": digest(SYSTEM_PROMPT)},
-        "approver": {"mode": args.approver, "description": "a scripted lookup table, not a person"
-                     if args.approver == "scripted" else "a person at the terminal; the typed name is not authenticated"},
-        "custodian": {"managed_by_this_run": not args.custody_url, "ledger_id": ledger_id,
-                      "journal_source": journal_source,
-                      "separation": "separate process, same OS user and machine as the agent"
-                      if not args.custody_url else "external; its separation is not known to this run"},
-        "services": "policy gateway, approval service and execution gateway run in the agent's process",
-        "started_at": iso(started), "finished_at": iso(utc_now()), "git": _git(),
+                  "system_prompt_sha256": raw["system_prompt_sha256"]},
+        "approver": {"mode": args.approver, "description": "a scripted lookup table in the gateway, not a person"
+                     if not interactive else
+                     "a person at the gateway process's terminal; the typed name is not authenticated"},
+        "processes": {
+            "custodian": "external" if args.custody_url else "started by this run",
+            "gateway": "policy, approvals, execution, their keys and the business database, in one process",
+            "agent": "model client, framework, runtime and ledger; holds URLs and tokens, no HMAC key"},
+        "isolation": _isolation(processes, probe, bool(args.custody_url)),
+        "auditor": "business data and statement log through the gateway's auditor endpoint; keys copied from its "
+                   "state directory by the operator",
+        "ledger_id": ledger_id, "started_at": started, "finished_at": iso(), "git": _git(),
         "python": platform.python_version(), "platform": platform.platform(),
         "packages": {name: package_version(name) for name in PACKAGES},
         "policy_sha256": digest(policy), "cases_sha256": digest(cases), "max_model_calls_per_case": args.max_model_calls,
-        "timing_note": "perf_counter seconds around the calls. 'model' includes HTTP retries and their back-off."
-                       + ("" if live else " It measures the scripted server, so it says nothing about a model."),
-        "incomplete_cases": incomplete, "totals": _totals(results), "cases": results, "verification": verification,
-    })
+        "timing_note": "perf_counter seconds in the agent process, around the calls. 'model' includes HTTP retries "
+                       "and their back-off. 'gateway' and 'approval' are HTTP round trips on loopback."
+                       + ("" if live else " 'model' measures the scripted server and says nothing about a model."),
+        "incomplete_cases": incomplete, "totals": _totals(results), "cases": results, "verification": verification}))
 
+    print()
+    for result in results:
+        print(f"{result['case_id']} {result['title']}: refunded {result['executed_minor']} minor units"
+              + (", claim does not match" if result["claim_matches_system"] is False else ""))
     print()
     for name in ("adl_verify", "adl_custody_verify"):
         print(verification[name]["output"].splitlines()[0])
     print_report(report)
-    print(f"{'PASS' if verification['reconcile_self_check']['pass'] else 'FAIL'} reconcile self-check: "
-          f"{sum(t['caught'] for t in report['self_check'])}/{len(report['self_check'])} tampered copies caught")
-    leaked = _leaked(out, [s.encode() for s in (endpoint.api_key, producer, auditor)] + [receipt_key, approval_key])
-    if leaked:
-        print(f"FAIL a credential of this run appears in {', '.join(leaked)}; do not share the output", file=sys.stderr)
-    print(f"Output in {out}")
-    passed = (report["pass"] and verification["reconcile_self_check"]["pass"] and not leaked
-              and all(verification[n]["exit_code"] == 0 for n in ("adl_verify", "adl_custody_verify", "adl_report")))
-    if not passed:
+    checks = {"reconcile self-check": verification["reconcile_self_check"]["pass"],
+              "agent process holds no service module": verification["agent_process_holds_no_service_module"]["pass"]}
+    if probe:
+        checks[f"isolation: {len(probe['denied_operations'])} operations denied to the agent's user, "
+               f"{len(probe['not_denied'])} not denied"] = probe["pass"]
+    secret = [model_key, producer, auditor, *gateway_tokens.values()]
+    leaked = [p.name for p in sorted(out.iterdir()) if p.is_file() and any(
+        s in p.read_bytes() for s in [*(s.encode() for s in secret), inputs["gateway_key"], inputs["approval_key"]])]
+    checks["no credential in the output files" + (f": found in {', '.join(leaked)}" if leaked else "")] = not leaked
+    for text, ok in checks.items():
+        print(f"{'PASS' if ok else 'FAIL'} {text}")
+    if args.discard_keys:
+        shutil.rmtree(keys)
+    print(f"Isolation: {'separate users' if probe else 'same user'}, one machine. Output in {out}")
+    if not (report["pass"] and all(checks.values()) and all(
+            verification[n]["exit_code"] == 0 for n in ("adl_verify", "adl_custody_verify", "adl_report"))):
         return 1
     if incomplete:
         print(f"ERROR incomplete run: the model or framework failed in {', '.join(incomplete)}", file=sys.stderr)
@@ -260,10 +387,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--model", default="scripted", help="'live', or 'scripted[:NAME]' with NAME one of "
                         + ", ".join(scripted_model.SCRIPTS))
-    parser.add_argument("--approver", choices=("scripted", "interactive"), default="scripted")
+    parser.add_argument("--approver", choices=("scripted", "interactive"), default="scripted",
+                        help="interactive: the gateway process asks on its terminal")
+    parser.add_argument("--separate-users", action="store_true",
+                        help="run custodian, gateway and agent under three unused user ids (Linux, root)")
     parser.add_argument("--out", help="new output directory (default: runs/governed-refunds-TIME)")
-    parser.add_argument("--keep-keys", metavar="DIR", help="new directory in which to keep the run's two HMAC keys, "
-                        "to repeat the reconciliation later (default: they are deleted)")
+    parser.add_argument("--discard-keys", action="store_true",
+                        help="do not leave the run's HMAC keys in OUT/keys; reconciliation cannot be repeated then")
     parser.add_argument("--custody-url", help="use this running custodian instead of starting one")
     parser.add_argument("--producer-token-file")
     parser.add_argument("--auditor-token-file")
@@ -280,29 +410,28 @@ def main(argv: Optional[list[str]] = None) -> int:
         parser.error("--max-model-calls must be at least 2")
     if args.custody_url and not (args.producer_token_file and args.auditor_token_file):
         parser.error("--custody-url needs --producer-token-file and --auditor-token-file")
-
-    # The endpoint is configured by ADL_LLM_* alone, and nothing is sent to a tracing service.
-    for name in [n for n in os.environ if n.startswith("OPENAI_")]:
-        del os.environ[name]
-    for name in ("LANGSMITH_TRACING", "LANGCHAIN_TRACING_V2", "LANGSMITH_TRACING_V2", "LANGCHAIN_TRACING"):
-        os.environ[name] = "false"
+    problem = isolation.unavailable() if args.separate_users else None
+    absent = [name for name in ("langgraph", "langchain_openai") if importlib.util.find_spec(name) is None]
+    unset = [name for name in ENDPOINT if not os.environ.get(name, "").strip()] if args.model == "live" else []
+    if absent:
+        problem = f"{', '.join(absent)} not installed. Install the optional extra: pip install '.[live]'"
+    elif unset:
+        problem = f"a live run needs the environment variables {', '.join(unset)}"
+    if problem:
+        print(f"ERROR {problem}", file=sys.stderr)
+        return 2
 
     out = Path(args.out or f"runs/governed-refunds-{time.strftime('%Y%m%dT%H%M%S')}").resolve()
+    previous = os.umask(0o077)  # every output file is owner-only
     try:
-        if args.model == "live":
-            from .agent import Endpoint
-            Endpoint.from_environment()  # fail before creating anything
+        out.mkdir(parents=True)
         with tempfile.TemporaryDirectory(prefix="adl-refunds-") as temporary:
-            work = Path(temporary)
-            keys = Path(args.keep_keys).resolve() if args.keep_keys else work / "keys"
-            keys.mkdir(mode=0o700, parents=True)
-            out.mkdir(mode=0o700, parents=True)
-            return run(args, out, work, keys)
-    except ImportError as exc:
-        print(f"ERROR {exc}. Install the optional extra: pip install '.[live]'", file=sys.stderr)
-    except (OSError, ValueError, KeyError, RuntimeError, LedgerError, subprocess.SubprocessError) as exc:
+            return run(args, out, Path(temporary))
+    except (OSError, ValueError, KeyError, RuntimeError, LedgerError, GatewayError, subprocess.SubprocessError) as exc:
         print(f"ERROR {type(exc).__name__}: {exc}", file=sys.stderr)
-    return 2
+        return 2
+    finally:
+        os.umask(previous)
 
 
 if __name__ == "__main__":

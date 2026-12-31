@@ -7,14 +7,13 @@ from __future__ import annotations
 
 import json
 import os
-import sqlite3
 import time
 import warnings
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from langchain_core.callbacks import BaseCallbackHandler
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import StructuredTool
 from langchain_openai import ChatOpenAI
 from langgraph.errors import GraphRecursionError
@@ -23,7 +22,9 @@ from openai import APIStatusError, DefaultHttpxClient
 
 from decision_ledger import LedgerError
 
-from .runtime import OUTCOMES, AgentRuntime
+from .common import MAX_TEXT, OUTCOMES, TOOL_ARGUMENTS
+from .gateway_client import GatewayError
+from .runtime import AgentRuntime, raw_text
 
 SYSTEM_PROMPT = """\
 You handle refund requests for an online shop. Each conversation is one support case.
@@ -57,14 +58,26 @@ _SCHEMAS = {
 }
 
 
-def _tool(name: str, call: Callable[..., dict]) -> StructuredTool:
+def _tool(name: str) -> StructuredTool:
+    """Declares a tool to the model. Execution goes through ``_dispatcher`` instead."""
     description, properties = _SCHEMAS[name]
-    # A JSON-schema dict, not a pydantic model: the framework then passes the model's
-    # arguments through unchecked, and the runtime records malformed ones and rejects them.
+    assert set(properties) == set(TOOL_ARGUMENTS[name])
     schema = {"title": name, "type": "object", "properties": properties,
               "required": list(properties), "additionalProperties": False}
-    return StructuredTool(name=name, description=description, args_schema=schema,
-                          func=lambda **arguments: json.dumps(call(**arguments), sort_keys=True))
+    return StructuredTool(name=name, description=description, args_schema=schema, func=lambda **_: None)
+
+
+def _dispatcher(runtime: AgentRuntime) -> Callable[..., ToolMessage]:
+    """Intercept every tool call before the framework looks at name or arguments.
+
+    The runtime then sees and records unknown tools, unexpected arguments and arguments whose
+    names the framework reserves for itself.
+    """
+    def handle(request: Any, execute: Any) -> ToolMessage:
+        call = request.tool_call
+        result = runtime.dispatch(call["name"], call["args"])
+        return ToolMessage(json.dumps(result, sort_keys=True), name=call["name"], tool_call_id=call["id"])
+    return handle
 
 
 class _CallRecorder(BaseCallbackHandler):
@@ -78,17 +91,22 @@ class _CallRecorder(BaseCallbackHandler):
         self.calls: list[dict] = []
         self.attempts: list[dict] = []  # HTTP attempts of the call in progress
         self._start = 0.0
+        self._last_body = ""
 
     def on_request(self, request: Any) -> None:
         self.attempts.append({"status": None, "seconds": None, "_start": time.perf_counter()})
 
     def on_response(self, response: Any) -> None:
         response.read()
+        # Kept for the record if a 200 answer turns out to be unusable. Error bodies are not
+        # kept: they can quote part of the API key.
+        self._last_body = response.text[:MAX_TEXT] if response.status_code == 200 else ""
         attempt = self.attempts[-1]
         attempt.update(status=response.status_code, seconds=time.perf_counter() - attempt["_start"])
 
     def on_chat_model_start(self, serialized: Any, messages: Any, **kwargs: Any) -> None:
         self.attempts.clear()
+        self._last_body = ""
         self._start = time.perf_counter()
 
     def _finish(self, info: dict) -> None:
@@ -100,7 +118,8 @@ class _CallRecorder(BaseCallbackHandler):
     def on_llm_error(self, error: BaseException, **kwargs: Any) -> None:
         # The exception text can quote the request or part of the key: keep type and status only.
         self._finish({"model_returned": None, "error": type(error).__name__,
-                      "http_status": getattr(error, "status_code", None)})
+                      "http_status": getattr(error, "status_code", None),
+                      "unusable_response_raw": self._last_body})
 
     def on_llm_end(self, response: Any, **kwargs: Any) -> None:
         message: AIMessage = response.generations[0][0].message
@@ -108,9 +127,10 @@ class _CallRecorder(BaseCallbackHandler):
         self._finish({
             "model_returned": meta.get("model_name"), "finish_reason": meta.get("finish_reason"),
             "input_tokens": usage.get("input_tokens"), "output_tokens": usage.get("output_tokens"),
-            "tool_calls": [c["name"] for c in message.tool_calls],
-            "invalid_tool_calls": [str(c.get("name")) for c in message.invalid_tool_calls],
-            "text": str(message.text)[:2000],
+            "tool_calls": [c["name"][:MAX_TEXT] for c in message.tool_calls],
+            "invalid_tool_calls": [{"name": raw_text(c.get("name")), "arguments_raw": raw_text(c.get("args"))}
+                                   for c in message.invalid_tool_calls],
+            "text": str(message.text)[:MAX_TEXT],
         })
 
 
@@ -145,7 +165,8 @@ class RefundAgent:
             max_retries=max_retries)  # the OpenAI client backs off on 429, 5xx and connection errors
         # handle_tool_errors=False: a tool raises only if evidence could not be recorded or a
         # service failed. That must stop the run, not become a message to the model.
-        tools = ToolNode([_tool(name, call) for name, call in runtime.tools.items()], handle_tool_errors=False)
+        tools = ToolNode([_tool(name) for name in TOOL_ARGUMENTS], handle_tool_errors=False,
+                         wrap_tool_call=_dispatcher(runtime))
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", DeprecationWarning)  # superseded by the langchain package
             self._graph = create_react_agent(model, tools, prompt=SYSTEM_PROMPT)
@@ -165,8 +186,8 @@ class RefundAgent:
             ended = "agent_finished"
         except GraphRecursionError:
             ended = "step_limit"
-        except (LedgerError, sqlite3.Error, OSError):
-            raise  # evidence or business system unavailable: stop the run
+        except (LedgerError, GatewayError, OSError):
+            raise  # evidence cannot be recorded, or the gateway is unavailable: stop the run
         except Exception as exc:  # noqa: BLE001 - endpoint or framework failure: record it, go on
             status = f":{exc.status_code}" if isinstance(exc, APIStatusError) else ""
             ended = f"error:{type(exc).__name__}{status}"

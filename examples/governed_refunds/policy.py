@@ -1,4 +1,4 @@
-"""The versioned refund policy and the gateway that evaluates it.
+"""The versioned refund policy.
 
 ``decide`` is a pure function of (policy, facts, action), so the reconciler can recompute
 every recorded verdict. Approval threshold and ceiling apply to the total refunded on the
@@ -11,11 +11,9 @@ import json
 import os
 from datetime import date
 from pathlib import Path
-from typing import Callable
 
-from .common import action_problem, digest
+from .common import ALLOW, DENY, NEEDS_APPROVAL, action_problem, digest
 
-ALLOW, DENY, NEEDS_APPROVAL = "allow", "deny", "needs_approval"
 DEFAULT_POLICY = Path(__file__).with_name("policy.json")
 
 
@@ -56,21 +54,3 @@ def decide(policy: dict, facts: dict, action: dict) -> tuple[str, str]:
     if total > limits["approval_above_minor"]:
         return NEEDS_APPROVAL, "above_approval_threshold"
     return ALLOW, "within_automatic_limit"
-
-
-class PolicyGateway:
-    """Evaluates actions against one policy version, using facts it reads itself."""
-
-    def __init__(self, policy: dict, read_facts: Callable[[str, str], dict]) -> None:
-        self.policy = policy
-        self.version = policy_version(policy)
-        self._read_facts = read_facts
-
-    def evaluate(self, action: dict) -> dict:
-        if action_problem(action):
-            facts = None
-            verdict, reason = DENY, "malformed_action"
-        else:
-            facts = self._read_facts(action["case_id"], action["order_id"])
-            verdict, reason = decide(self.policy, facts, action)
-        return {"verdict": verdict, "reason": reason, "policy_version": self.version, "facts": facts}

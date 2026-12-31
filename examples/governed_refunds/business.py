@@ -1,7 +1,7 @@
 """A synthetic business system (orders, help-desk tickets, refunds) in one SQLite file.
 
-Only the execution gateway opens this database during a run. The reconciler reads it
-afterwards, read-only.
+Only the gateway service opens it. The same file holds the gateway's log of the statements
+it signed, so that a refund and the statement about it are written in one transaction.
 """
 
 from __future__ import annotations
@@ -12,6 +12,8 @@ import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator, Optional
+
+from decision_ledger import canonical_json
 
 TODAY = "2026-12-15"  # fixed, so that refund windows do not depend on when the example runs
 
@@ -47,6 +49,7 @@ CREATE TABLE refunds (
     amount_minor INTEGER NOT NULL CHECK (typeof(amount_minor) = 'integer' AND amount_minor > 0),
     currency TEXT NOT NULL, action_digest TEXT NOT NULL, policy_version TEXT NOT NULL,
     approval_nonce TEXT UNIQUE, executed_at TEXT NOT NULL);
+CREATE TABLE statements (serial INTEGER PRIMARY KEY, statement TEXT NOT NULL);
 """
 
 # The fields of a refund row that a gateway receipt repeats and authenticates.
@@ -116,14 +119,16 @@ class BusinessSystem:
             [row[name] for name in RECEIPT_FIELDS])
 
 
+    def next_serial(self) -> int:
+        return self._one("SELECT COALESCE(MAX(serial), 0) + 1 AS n FROM statements")["n"]
+
+    def log_statement(self, statement: dict) -> None:
+        self._db.execute("INSERT INTO statements VALUES (?, ?)", (statement["serial"], canonical_json(statement)))
+
+
 def dump(path: str | os.PathLike) -> dict:
-    """Read a database, or a JSON dump made by this function, into plain dicts."""
-    raw = Path(path)
-    with raw.open("rb") as stream:
-        is_sqlite = stream.read(16) == b"SQLite format 3\x00"
-    if not is_sqlite:
-        return json.loads(raw.read_text(encoding="utf-8"))
-    db = sqlite3.connect(f"{raw.resolve().as_uri()}?mode=ro", uri=True)
+    """Read a database into plain dicts, without its statement log."""
+    db = _read_only(path)
     db.row_factory = sqlite3.Row
     try:
         def rows(table: str, order: str) -> list[dict]:
@@ -133,3 +138,15 @@ def dump(path: str | os.PathLike) -> dict:
                 "refunds": rows("refunds", "refund_seq")}
     finally:
         db.close()
+
+
+def statement_log(path: str | os.PathLike) -> list[dict]:
+    db = _read_only(path)
+    try:
+        return [json.loads(text) for (text,) in db.execute("SELECT statement FROM statements ORDER BY serial")]
+    finally:
+        db.close()
+
+
+def _read_only(path: str | os.PathLike) -> sqlite3.Connection:
+    return sqlite3.connect(f"{Path(path).resolve().as_uri()}?mode=ro", uri=True)

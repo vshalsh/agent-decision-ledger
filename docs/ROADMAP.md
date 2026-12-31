@@ -41,9 +41,9 @@ intentionally narrow. Keep the event format interoperable and the core standard-
       its existing evidence semantics. No dependency on ADL for DriftWarden's correctness.
 - [ ] Optional enterprise-finance example using synthetic data and explicit external approval
       enforcement. No client data or private implementation should be published.
-      *Partly implemented (`examples/governed_refunds/`): synthetic refunds behind a policy, an
-      approval and an execution gateway, with reconciliation, exercised with a scripted model.
-      Still open: a recorded run with a real model, and enforcement outside the agent's process.*
+      *Partly implemented (`examples/governed_refunds/`): synthetic refunds behind a gateway
+      service in its own process, with reconciliation, exercised with a scripted model.
+      Still open: a recorded run with a real model, and services under separate administration.*
 
 ## Milestone D — performance and publication
 

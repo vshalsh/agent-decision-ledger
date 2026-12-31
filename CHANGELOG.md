@@ -2,9 +2,10 @@
 
 ## Unreleased — governed refunds reference integration
 
-- Added `examples/governed_refunds/`: a LangGraph agent behind a policy gateway, an approval
-  service and an execution gateway, on synthetic data, with every step recorded in a ledger
-  committed to a custodian. A deterministic reconciler compares ledger and business system.
+- Added `examples/governed_refunds/`: a LangGraph agent and, in a separate process, a gateway service
+  that owns policy, approvals, execution and a synthetic business system. Every step is
+  recorded in a ledger committed to a custodian. A deterministic reconciler compares ledger,
+  gateway log and business data. `--separate-users` runs the three processes as three users.
   Runs against an OpenAI-compatible endpoint or offline against a scripted model.
 - Added the optional extra `live` with pinned versions for this example (Python 3.11+). The
   library is unchanged and still has no dependencies.
