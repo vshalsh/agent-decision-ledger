@@ -1,0 +1,23 @@
+name: endpoint-probe
+on:
+  push:
+    branches: ["L-006-*"]
+    paths: [".github/workflows/endpoint-probe.yml"]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          K: ${{ secrets.ADL_LLM_API_KEY }}
+        run: |
+          set +e
+          T='[{"type":"function","function":{"name":"lookup_order","description":"Look up an order","parameters":{"type":"object","properties":{"order_id":{"type":"string"}},"required":["order_id"]}}}]'
+          post() { echo "--- $1"; curl -sS -w '\nHTTP %{http_code}\n' https://api.anthropic.com/v1/chat/completions -H "Authorization: Bearer $K" -H "Content-Type: application/json" -d "$2" | head -c 900; echo; }
+          post "plain" '{"model":"claude-sonnet-5-6","max_tokens":50,"messages":[{"role":"user","content":"Say hi"}]}'
+          post "temp0" '{"model":"claude-sonnet-5-6","max_tokens":50,"temperature":0,"messages":[{"role":"user","content":"Say hi"}]}'
+          post "tools" "{\"model\":\"claude-sonnet-5-6\",\"max_tokens\":200,\"messages\":[{\"role\":\"user\",\"content\":\"Look up order ORD-1.\"}],\"tools\":$T}"
+          post "tools+temp0" "{\"model\":\"claude-sonnet-5-6\",\"max_tokens\":200,\"temperature\":0,\"messages\":[{\"role\":\"system\",\"content\":\"You are a refund agent.\"},{\"role\":\"user\",\"content\":\"Look up order ORD-1.\"}],\"tools\":$T}"
+          echo "--- models"; curl -sS https://api.anthropic.com/v1/models -H "x-api-key: $K" -H "anthropic-version: 2023-06-01" | head -c 900
