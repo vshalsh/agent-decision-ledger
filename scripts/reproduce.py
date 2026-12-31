@@ -31,6 +31,7 @@ import platform
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from hashlib import sha256
 from pathlib import Path
@@ -42,6 +43,7 @@ MATRIX = "bench/governed/results/scripted_matrix.json"
 INTEGRITY = "bench/results/integrity.jsonl"
 SEPARATE_RUN = "default-separate-users"
 ABSENT = "<absent>"
+SUMMARY_ROWS = 20  # differences printed per step; the report has all
 KILL9_TRIALS = 50  # in the committed result
 # The committed custody test log is from a root run. Without root only this test may skip.
 ROOT_ONLY_CUSTODY_TEST = "test_privilege_separation_between_custodian_and_agent_users"
@@ -284,8 +286,10 @@ def pytest(ctx: Context, step: dict, name: str, *args: str) -> dict[str, str]:
     need_module("pytest", hint="requirements/test.lock or the `test` extra")
     # As root the root-only tests must run: with this set they fail instead of skipping.
     required = {"ADL_REQUIRE_PRIVSEP": "1"} if ctx.root and platform.system() == "Linux" else {}
-    _, log = ctx.run(step, name, "-m", "pytest", "-v", "-rs", "-p", "no:cacheprovider", *args,
-                     timeout=2400, COLUMNS="200", **required)
+    # Its own temporary root: /tmp/pytest-of-USER may be left over from, and owned by, another user.
+    with tempfile.TemporaryDirectory(prefix="adl-reproduce-") as temporary:
+        _, log = ctx.run(step, name, "-m", "pytest", "-v", "-rs", "-p", "no:cacheprovider", *args,
+                         timeout=2400, COLUMNS="200", PYTEST_DEBUG_TEMPROOT=temporary, **required)
     found = outcomes(log)
     lines = log.strip().splitlines()
     step["summary_line"] = lines[-1].strip("= ") if lines else ""
@@ -424,9 +428,12 @@ def source() -> dict:
             "decision_ledger_tree": git("rev-parse", "HEAD:decision_ledger")}
 
 
+def cut(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[:limit - 3] + "..."
+
+
 def short(value: Any) -> str:
-    text = value if value is ABSENT else json.dumps(value)
-    return text if len(text) <= 90 else text[:87] + "..."
+    return cut(value if value is ABSENT else json.dumps(value), 90)
 
 
 def summary(report: dict) -> str:
@@ -447,9 +454,12 @@ def summary(report: dict) -> str:
         if step["status"] == "skipped":
             counts = [step["reason"]]
         lines.append(f"{step['status'].upper():9} {step['step']}: {'; '.join(counts)} [{step['seconds']} s]")
-        for row in step.get("mismatches", ()):
-            lines.append(f"            {step['committed']} {row['path']}: "
+        rows = step.get("mismatches", [])
+        for row in rows[:SUMMARY_ROWS]:
+            lines.append(f"            {step['committed']} {cut(row['path'], 160)}: "
                          f"committed {short(row['committed'])}, regenerated {short(row['regenerated'])}")
+        if len(rows) > SUMMARY_ROWS:
+            lines.append(f"            ... and {len(rows) - SUMMARY_ROWS} more, all in reproduction-report.json")
         lines += [f"            check failed: {c['check']}: {short(c['detail'])}"
                   for c in step.get("checks", ()) if not c["passed"]]
         if "failure" in step:
