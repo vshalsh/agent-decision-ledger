@@ -1,0 +1,25 @@
+name: models-probe
+on:
+  push:
+    branches: ["L-006-*"]
+    paths: [".github/workflows/models-probe.yml"]
+permissions:
+  contents: read
+  models: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Tool-calling probe against GitHub Models
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          for m in openai/gpt-4.1-mini openai/gpt-4o-mini; do
+            echo "== $m"
+            curl -sS -w '\nHTTP %{http_code}\n' https://models.github.ai/inference/chat/completions \
+              -H "Authorization: Bearer $GITHUB_TOKEN" -H "Content-Type: application/json" \
+              -d "{\"model\":\"$m\",\"messages\":[{\"role\":\"user\",\"content\":\"Look up order ORD-1.\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"lookup_order\",\"description\":\"Look up an order\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"}},\"required\":[\"order_id\"]}}}]}" | head -c 1500
+            echo
+          done
+          curl -sS -D - -o /dev/null https://models.github.ai/inference/chat/completions -H "Authorization: Bearer $GITHUB_TOKEN" -H "Content-Type: application/json" -d '{"model":"openai/gpt-4.1-mini","messages":[{"role":"user","content":"hi"}],"max_tokens":1}' | grep -i -E 'ratelimit|^HTTP' || true
