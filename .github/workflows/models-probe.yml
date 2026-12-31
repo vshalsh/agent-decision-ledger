@@ -15,21 +15,9 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          python3 - <<'PY'
-          import json, os, urllib.request
-          body = {"model": "openai/gpt-4.1-mini", "messages": [{"role": "user", "content": "Look up order ORD-1."}],
-                  "tools": [{"type": "function", "function": {"name": "lookup_order", "description": "Look up an order",
-                             "parameters": {"type": "object", "properties": {"order_id": {"type": "string"}}, "required": ["order_id"]}}}]}
-          req = urllib.request.Request("https://models.github.ai/inference/chat/completions", data=json.dumps(body).encode(),
-                                       headers={"Authorization": "Bearer " + os.environ["GITHUB_TOKEN"], "Content-Type": "application/json", "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2026-03-10", "User-Agent": "adl-probe"})
-          try:
-              with urllib.request.urlopen(req, timeout=60) as r:
-                  raw = r.read(); print("raw", raw[:200]); print("status", r.status, "bytes", len(raw), "ctype", r.headers.get("content-type"))
-                  print("ratelimit", {k: v for k, v in r.headers.items() if "ratelimit" in k.lower()})
-                  d = json.loads(raw); m = d["choices"][0]["message"]
-                  print("model", d.get("model"), "finish", d["choices"][0].get("finish_reason"))
-                  print("tool_calls", [(t["function"]["name"], t["function"]["arguments"]) for t in (m.get("tool_calls") or [])])
-                  print("usage", d.get("usage", {}).get("total_tokens"))
-          except urllib.error.HTTPError as e:
-              print("HTTPError", e.code, e.read()[:600])
-          PY
+          set +e
+          B='{"model":"openai/gpt-4.1-mini","messages":[{"role":"user","content":"Say hi"}],"max_tokens":5}'
+          echo "--- A models.github.ai"; curl -sS -i -X POST https://models.github.ai/inference/chat/completions -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github+json" -H "Content-Type: application/json" -d "$B" | head -c 1200 | cat -v
+          echo; echo "--- B catalog"; curl -sS -i https://models.github.ai/catalog/models -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github+json" | head -c 700 | cat -v
+          echo; echo "--- C azure legacy"; curl -sS -i -X POST https://models.inference.ai.azure.com/chat/completions -H "Authorization: Bearer $GITHUB_TOKEN" -H "Content-Type: application/json" -d '{"model":"gpt-4o-mini","messages":[{"role":"user","content":"Say hi"}],"max_tokens":5}' | head -c 1200 | cat -v
+          echo; echo "--- D env"; env | grep -i -E 'proxy' | sed 's/=.*/=<set>/'; getent hosts models.github.ai
