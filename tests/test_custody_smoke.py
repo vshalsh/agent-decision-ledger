@@ -1,4 +1,6 @@
 """Developer smoke test for the checkpoint custodian; the full suite is separate."""
+import os
+import socket
 import threading
 
 import pytest
@@ -6,6 +8,7 @@ import pytest
 from decision_ledger import Ledger
 from decision_ledger.checkpoint import _decode, read_key
 from decision_ledger.custody import (Custodian, CustodyClient, CustodyDivergedError, CustodyRequestError,
+                                     CustodyStateError,
                                      create_server, init_state)
 
 
@@ -62,3 +65,34 @@ def test_commit_extend_verify_and_refuse(tmp_path):
     with Custodian(state) as reopened:
         assert reopened.latest(ledger_id)["head"] == new.head
         assert reopened.latest(ledger_id)["checkpoint"] == new.checkpoint
+
+
+def test_access_log_escapes_client_bytes(tmp_path, capfd):
+    init_state(tmp_path / "state")
+    with Custodian(tmp_path / "state") as custodian:
+        server = create_server(custodian)
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            for request in (b"\x1b[31mFORGED\x1b[0m / HTTP/1.1\r\n\r\n",
+                            b"GET /\x1b[31m\x9b HTTP/1.1\r\n\r\n",
+                            b"GET / \x1b[31mHTTP/9\r\n\r\n"):
+                with socket.create_connection(server.server_address[:2], timeout=5) as conn:
+                    conn.sendall(request)
+                    answer = b"".join(iter(lambda: conn.recv(4096), b""))
+                assert b"\x1b" not in answer and b"FORGED" not in answer
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+    log = capfd.readouterr().err
+    assert "\\x1b[31mFORGED" in log
+    assert all(" " <= c <= "~" or c == "\n" for c in log)
+
+
+@pytest.mark.skipif(os.geteuid() != 0, reason="changing a file's owner needs root")
+def test_key_owned_by_another_user_is_refused(tmp_path):
+    init_state(tmp_path / "state")
+    os.chown(tmp_path / "state" / "key", 61009, -1)
+    with pytest.raises(CustodyStateError, match="not owned"):
+        Custodian(tmp_path / "state")

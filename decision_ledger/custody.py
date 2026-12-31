@@ -38,7 +38,7 @@ from pathlib import Path
 from typing import Any, BinaryIO, Iterator, Optional
 
 from .chain import GENESIS_HASH, canonical_json, compute_hash, is_hex64, is_utc_timestamp
-from .checkpoint import Checkpoint, CheckpointError, _decode, _mac, _validate_id, read_key
+from .checkpoint import Checkpoint, CheckpointError, _decode, _mac, _validate_id, _validate_key
 from .errors import LedgerCorruptError, LedgerError
 from .ledger import _utc_now, format_ts
 from .verify import (HASH_MISMATCH, MALFORMED, SEQUENCE_GAP, Break, _lock_shared, check_shape,
@@ -242,7 +242,9 @@ class Custodian:
             raise CustodyStateError("the custodian requires POSIX file locking (Linux/macOS)")
         self.state_dir = Path(state_dir)
         _check_state_dir(self.state_dir)
-        self._key = read_key(self.state_dir / "key")
+        # The rules of checkpoint.read_key, plus the ownership rule of the other state files.
+        self._key = _read_private(self.state_dir / "key", 32)
+        _validate_key(self._key)
         self._token_hashes = _load_token_hashes(self.state_dir / "tokens.json")
         self._journal_path = self.state_dir / "journal.jsonl"
         self._lock = threading.Lock()  # serialises commits and close
@@ -621,6 +623,9 @@ class CustodyServer(ThreadingHTTPServer):
         return f"{'https' if self.tls else 'http'}://{f'[{host}]' if ':' in host else host}:{port}"
 
     def log(self, text: str) -> None:
+        # Every log line passes here. Escape anything but printable ASCII, whatever field it
+        # came from, so that a client cannot send terminal sequences or forge lines.
+        text = "".join(c if " " <= c <= "~" else ascii(c)[1:-1] for c in text)
         if not self.quiet:
             print(f"{format_ts(_utc_now())} {text}", file=sys.stderr, flush=True)
 

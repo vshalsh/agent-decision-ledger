@@ -69,9 +69,19 @@ adl checkpoint LEDGER --ledger-id ID --key-file FILE -o NEW_CHECKPOINT
                                            authenticate the verified head and count
 adl report LEDGER -o REPORT.html [--title]  write a self-contained HTML audit report
 adl stats  LEDGER [--format text|json]     counts by kind and actor, time span, chain status
+adl custody init STATE_DIR                 create a checkpoint custodian's state and tokens
+adl custody serve STATE_DIR [--host HOST] [--port PORT] [--tls-cert FILE --tls-key FILE]
+                                           run the custodian as a separate process
+adl custody commit LEDGER --ledger-id ID --url URL [--token-file FILE]
+                                           send records the custodian does not have yet
+adl custody verify LEDGER --ledger-id ID --url URL [--token-file FILE] [--format text|json]
+                                           check a ledger against the latest commitment
+adl custody status --ledger-id ID --url URL [--token-file FILE]
+                                           show the latest commitment
 ```
 
-Exit codes are the same for all four commands. `0` means the chain verified (and, for
+The `adl custody` commands and their exit codes are described in
+[docs/CUSTODY.md](docs/CUSTODY.md). For the other four, exit codes are the same. `0` means the chain verified (and, for
 `verify`, every supplied expectation was met). `1` means the chain is
 broken or an expectation failed. `2` means a usage or I/O error, such as a missing file or a
 directory passed instead of a file. `stats` and `report` therefore also exit `1` on a broken
@@ -248,7 +258,9 @@ or breaks the JSON entirely.
 ## Grounding & traceability
 
 The tool contains no AI, but it is used to vouch for AI-produced output, so its claims are
-checked by two deterministic verifiers. Neither involves sampling or judgment.
+checked by three deterministic verifiers: two that need only the ledger file, and a third, the
+[checkpoint custodian](#the-checkpoint-custodian-freshness), that also checks it against
+history committed elsewhere. None involves sampling or judgment.
 
 **1. Chain-recompute verifier.** `adl verify` (or `verify_file`) recomputes every hash
 from the raw ledger bytes.
