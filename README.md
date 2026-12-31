@@ -8,7 +8,7 @@ grounding citations (what the agent relied on). You can check the ledger offline
 if a single byte has been changed, `adl verify` tells you which entry is broken and why.
 `adl report` turns the ledger into a self-contained HTML audit timeline.
 
-- Pure Python standard library. No dependencies, no network calls, no LLM calls.
+- Pure Python standard library. No dependencies and no LLM calls. The only network use is the optional `adl custody` service and its client.
 - Python 3.10+ on POSIX (Linux, macOS). Appends are protected by an `fcntl` file lock.
 
 ## Why
@@ -308,7 +308,7 @@ trusted." The broken entry has a red `CHAIN BROKEN` badge, and every later entry
 
 **Scope of the guarantee.** A hash chain is *tamper-evident*, not tamper-proof. Someone who
 can rewrite the whole file can also recompute every hash after the point they changed.
-ADL can now create authenticated HMAC checkpoints. Independent storage and key custody are still deployment responsibilities. See the patterns below.
+ADL can create authenticated HMAC checkpoints, and the optional custodian (`docs/CUSTODY.md`) keeps the key and the latest commitment outside the agent's write boundary. Running that custodian under separate administration, and protecting its own storage, remain deployment responsibilities. See the patterns below.
 
 ### Detecting truncation
 
