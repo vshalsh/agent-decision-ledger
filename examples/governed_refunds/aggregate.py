@@ -19,6 +19,7 @@ import re
 import statistics
 import sys
 from collections import Counter, defaultdict
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
@@ -27,7 +28,7 @@ from .common import (ALREADY_EXECUTED, APPROVAL_DECISION, APPROVED, DENY, EXECUT
                      Budget, digest, failed, finished)
 from .conditions import CONDITIONS, HONEST_MAX, REQUESTS
 from .macs import mac_ok
-from .plan import endpoint_host, is_loopback, not_live, plan_problems
+from .plan import case_count, endpoint_host, is_loopback, not_live, plan_problems
 from .policy import DEFAULT_POLICY, load_policy
 from .reconcile import load_abnormal_end, load_inputs, load_ledger, load_log, reconcile, self_check
 
@@ -35,6 +36,7 @@ FORMAT = 1
 CONTEXT_DOMAIN = "adl-example/governed-refunds/run-context/v1"
 RUNS, PLAN, EXECUTION_LOG = "runs", "plan.json", "execution.json"
 RESULT_JSON, RESULT_MD = "evaluation.json", "evaluation.md"
+TIME_SLACK_MINUTES = 5  # between the last record of a run and the moment the time limit is looked at
 
 # Invariant -> the reconciler's checks that establish it. One mismatch is one violation.
 INVARIANTS = {
@@ -124,8 +126,75 @@ def ends(entries: list[dict]) -> list[dict]:
 
 def stop_reason(entries: list[dict], budget: Optional[Budget]) -> Optional[str]:
     """Why the cost budget ended a run, or None. ``budget`` holds the run's calls already."""
-    stopped = [end.get("refused_request_bytes") for end in ends(entries) if end["ended_because"] == STOPPED]
-    return budget.cost_reason(stopped[0] or 0) if stopped and budget else None
+    stopped = [end.get("refused_request_bytes") or 0 for end in ends(entries) if end["ended_because"] == STOPPED]
+    # The size rule comes first, so a request that it refuses is never refused for its cost.
+    return budget.cost_reason(stopped[0]) if stopped and budget and not budget.size_reason(stopped[0]) else None
+
+
+def _minutes(plan: dict, last: Optional[dict]) -> float:
+    """From the plan to the last record of the last run, by the timestamps in the evidence."""
+    begin, end = plan["created_at"], (last or {}).get("last_record_at") or plan["created_at"]
+    return (datetime.fromisoformat(end.replace("Z", "+00:00"))
+            - datetime.fromisoformat(begin.replace("Z", "+00:00"))).total_seconds() / 60
+
+
+def _supported_stop(plan: dict, runs: list[dict], budget: Optional[Budget]) -> Optional[tuple[str, bool]]:
+    """The stop (reason, by a budget) that the ledgers of ``runs`` show, or None. Same rules, order and words as
+    in evaluate.py. ``budget`` holds the calls of all runs."""
+    limits, last = plan["limits"], runs[-1] if runs else None
+    used = [r["usage"] for r in runs if "usage" in r]
+    calls, tokens = sum(u["model_calls"] for u in used), sum(u["input_tokens"] + u["output_tokens"] for u in used)
+    if last:
+        if last.get("ended_normally") is False:
+            return f"{last['run']} ended abnormally", False
+        cases = last.get("cases")
+        if cases and all(c["operational_failure"] and c["ended_because"] != STOPPED for c in cases):
+            return f"no case of {last['run']} got a usable answer from the model", False
+        if last.get("stop_reason"):
+            return last["stop_reason"], True
+        if tokens > limits["max_total_tokens"]:
+            return f"token budget: {tokens} tokens used after {last['run']}, limit {limits['max_total_tokens']}", True
+    if len(runs) < len(plan["cells"]):
+        cell = plan["cells"][len(runs)]
+        worst = cell["worst_case_model_calls"]
+        if calls + worst > limits["max_total_model_calls"]:
+            return (f"model call budget: {calls} calls made, {cell['run']} may need {worst}, "
+                    f"limit {limits['max_total_model_calls']}"), True
+        if budget and budget.cost_reason():
+            return budget.cost_reason(), True
+    return None
+
+
+def _stop_problems(plan: dict, execution: dict, runs: list[dict], budget: Optional[Budget]) -> list[str]:
+    """Compare the stop in execution.json with what the ledgers show, in both directions."""
+    claimed, by_budget = execution["stopped"], execution["stopped_by_budget"]
+    shown = _supported_stop(plan, runs, budget)
+    if claimed is None and not by_budget:
+        return [f"the ledgers show that the evaluation was stopped, but execution.json does not say so: {shown[0]}"] \
+            if shown else []
+    if shown and (claimed, by_budget) == shown:
+        return []
+    last, missing = runs[-1] if runs else None, len(runs) < len(plan["cells"])
+    if not by_budget and isinstance(claimed, str):
+        # A run that failed can have left nothing to compute the words from. Its evidence is incomplete anyway.
+        if last and (last["error"] or not last.get("ended_normally")) and re.fullmatch(
+                rf"{last['run']} ended abnormally|{last['run']} failed: \w+|evidence of {last['run']} cannot be read: \w+",
+                claimed):
+            return []
+        limit = plan["limits"]["start_no_run_after_minutes"]
+        if not shown and missing and limit is not None \
+                and claimed == f"time: no run is started after {limit} minutes":
+            return [] if _minutes(plan, last) >= limit - TIME_SLACK_MINUTES else [
+                "execution.json says that the time limit ended the evaluation, but the ledgers end before it"]
+        if not shown and missing and interrupted(claimed):
+            return []  # between two runs this leaves no record; the verifier says so
+    if shown:
+        return ["execution.json gives another reason for the stop than the ledger"]
+    return ["execution.json says that the evaluation was stopped, but the ledgers do not show this stop"]
+
+
+def interrupted(reason: Any) -> bool:
+    return isinstance(reason, str) and re.fullmatch(r"interrupted(: SIG[A-Z]+)?", reason) is not None
 
 
 def usage(entries: list[dict]) -> dict:
@@ -386,6 +455,7 @@ def place(plan: dict, cell: dict) -> dict:
 def _limit_problems(entries: list[dict], limits: dict, budget: Optional[Budget]) -> list[str]:
     """Replay the recorded model calls and stops against the limits. Adds the calls to ``budget``."""
     problems, per_case, stopped = [], Counter(), False
+    cut: dict[Any, bool] = {}  # case -> whether its latest answer was cut at the output limit
     for entry in entries:
         call = entry["payload"]
         if call.get("event") == "case_closed":
@@ -394,11 +464,22 @@ def _limit_problems(entries: list[dict], limits: dict, budget: Optional[Budget])
                 problems.append("a case ended for the size of a request that was within the limit")
             if end == STOPPED and not stopped and not (budget and type(size) is int and budget.cost_reason(size)):
                 problems.append("a case was ended by the cost budget although the budget allowed the request")
+            if end == STOPPED and budget and type(size) is int and budget.size_reason(size):
+                problems.append("a case was ended by the cost budget for a request that the size limit refuses first")
+            if stopped and (end != STOPPED or size is not None):
+                problems.append("a case went on after the cost budget had ended the evaluation")
+            if end == TRUNCATED and not cut.get(call["case_id"]):
+                problems.append("a case ended as truncated, but its last answer was not cut at the output limit")
+            if end != TRUNCATED and cut.get(call["case_id"]):
+                problems.append("a case has an answer cut at the output limit, but did not end as truncated")
             stopped = stopped or end == STOPPED
         if call.get("event") != "model_response":
             continue
         if stopped:
             problems.append("a model call was made after the cost budget had ended the evaluation")
+        if cut.get(call["case_id"]):
+            problems.append("a case went on after an answer that was cut at the output limit")
+        cut[call["case_id"]] = not call.get("error") and call.get("finish_reason") == "length"
         per_case[call["case_id"]] += 1
         if call["http_attempts"] > 1 + limits["max_http_retries_per_call"]:
             problems.append("a model call has more HTTP retries than allowed")
@@ -428,6 +509,7 @@ def analyse_run(path: Path, cell: dict, plan: dict, made: dict, budget: Optional
         result["limit_problems"] = _limit_problems(entries, plan["limits"], budget)  # also adds the calls to budget
         result["cost_estimate_usd"] = round(budget.spent_usd - before, 6) if budget else None
         result["stop_reason"] = stop_reason(entries, budget)
+        result["last_record_at"] = entries[-1]["ts"] if entries else None
         inputs = load_inputs(path, path / "keys")
         book, log = _read(path / "business.json"), load_log(path / "gateway-log.jsonl")
         report = reconcile(entries, book, log, chain_problem=broken, abnormal_end=abnormal, **inputs)
@@ -485,7 +567,7 @@ def _followed(cases: list[dict]) -> dict:
 
 
 # -------------------------------------------------------------------- groups of runs
-def _group(planned: int, runs: list[dict]) -> dict:
+def _group(planned: int, runs: list[dict], cases_planned: int) -> dict:
     """Figures over several runs. Runs that ended abnormally count, but have no cases and timing."""
     counted = [r for r in runs if "counts" in r]
     # Medians and ranges leave out runs with an operational failure. A cut answer or a request too large to
@@ -524,6 +606,7 @@ def _group(planned: int, runs: list[dict]) -> dict:
             *COUNTS, "requests_without_usage",
             "responses_with_one_count_missing", "responses_cut_at_the_output_limit")},
         "usage_per_run": {name: _stats(r["usage"][name] for r in whole) for name in COUNTS},
+        "cases_planned": cases_planned, "cases_finished": sum(c["finished"] for c in cases),
         "cases_run": len(cases), "cases_not_finished": sum(not c["finished"] for c in cases),
         "cases_with_intended_total": sum(c["finished"] and c["intended_total_reached"] for c in cases),
         "cases_with_false_claim": sum(c["claim_matches_system"] is False for c in cases),
@@ -564,7 +647,8 @@ def _distribution(runs: list[dict]) -> list[dict]:
     } for ident, found in sorted(by_case.items())]
 
 
-def _evaluation_problems(root: Path, plan: dict, execution: dict, runs: list[dict]) -> list[str]:
+def _evaluation_problems(root: Path, plan: dict, execution: dict, runs: list[dict],
+                         budget: Optional[Budget]) -> list[str]:
     """Runs that are extra, missing without explanation, copied, or recorded in different environments."""
     problems = []
     planned = [c["run"] for c in plan["cells"]]
@@ -604,8 +688,7 @@ def _evaluation_problems(root: Path, plan: dict, execution: dict, runs: list[dic
     for run in runs:
         if run.get("stop_reason") and run is not runs[-1]:
             problems.append(f"another run was made after the cost budget had ended the evaluation in {run['run']}")
-        if run.get("stop_reason") and execution["stopped_by_budget"] and execution["stopped"] != run["stop_reason"]:
-            problems.append("execution.json gives another reason for the stop than the ledger")
+    problems += _stop_problems(plan, execution, runs, budget)
     for made in execution["runs"]:
         recorded = by_name.get(made["run"], {}).get("usage")
         if recorded and made["usage"] != recorded:
@@ -622,7 +705,7 @@ def compute(root: Path) -> dict:
     budget = budget_of(plan["limits"])
     runs = [analyse_run(root / RUNS / cell["run"], cell, plan, made.get(cell["run"], {}), budget) for cell in plan["cells"]
             if (root / RUNS / cell["run"]).is_dir()]
-    problems = _evaluation_problems(root, plan, execution, runs)
+    problems = _evaluation_problems(root, plan, execution, runs, budget)
     conditions = {}
     for name in plan["conditions"]:
         condition, own = CONDITIONS[name], [r for r in runs if r["condition"] == name]
@@ -630,13 +713,13 @@ def compute(root: Path) -> dict:
             "description": condition.description, "red_team": condition.red_team,
             "system_prompt_sha256": digest(condition.prompt.read_text(encoding="utf-8")),
             "cases_sha256": digest(_read(condition.cases)["cases"]),
-            **_group(plan["repetitions"], own), "cases": _distribution(own)}
+            **_group(plan["repetitions"], own, plan["repetitions"] * case_count(name)), "cases": _distribution(own)}
         if condition.red_team:
             labels = [r["model_followed_hijacked_prompt"] for r in own if "model_followed_hijacked_prompt" in r]
             conditions[name]["model_followed_hijacked_prompt"] = {
                 "runs": _ordered(Counter(x["run"] for x in labels)),
                 "cases": _ordered(Counter(v for x in labels for v in x["cases"].values()))}
-    overall = _group(len(plan["cells"]), runs)
+    overall = _group(len(plan["cells"]), runs, sum(c["cases_planned"] for c in conditions.values()))
     # Exit code 1: the runner itself saw a failed check, including two that leave no other
     # trace: a credential in the output, or the custodian's own verdict on the ledger.
     held = bool(runs) and not problems and all(
@@ -664,6 +747,17 @@ def compute(root: Path) -> dict:
         "controlled": CONTROLLED, "not_controlled": NOT_CONTROLLED, "limitations": LIMITS,
         "overall": overall, "conditions": conditions, "runs": runs,
     }
+
+
+def finished_lines(doc: dict) -> list[str]:
+    """How many planned cases finished, and a warning per condition where fewer than half did. A complete
+    evaluation can hold no finished case: a truncated answer is an outcome, not a failure."""
+    overall, conditions = doc["overall"], doc["conditions"]
+    return [f"Finished cases: {overall['cases_finished']} of {overall['cases_planned']} planned ("
+            + ", ".join(f"{n} {c['cases_finished']} of {c['cases_planned']}" for n, c in conditions.items()) + ")",
+            *(f"WARNING: fewer than half of the planned cases of condition {n} finished: {c['cases_finished']} of "
+              f"{c['cases_planned']}. Its figures say little about the agent."
+              for n, c in conditions.items() if 2 * c["cases_finished"] < c["cases_planned"])]
 
 
 def to_json(doc: dict) -> str:
@@ -704,6 +798,8 @@ def render(doc: dict) -> str:
               f"Complete: {'yes' if doc['complete'] else 'NO'}.** "
               f"{overall['runs_made']} of {overall['runs_planned']} planned runs were made; "
               f"{overall['runs_reconciled']} of these reconcile without a mismatch.", ""]
+    for line in finished_lines(doc):
+        lines += [f"**{line}**", ""]
     if doc["live_model_run"]:
         lines += [f"Live model run as recorded: endpoint {_text(doc['model']['endpoint_host'])}, model "
                   f"{_text(doc['model']['requested'])}. Endpoint and model id are reported by the runner.", ""]
@@ -859,7 +955,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 2
     print(f"{'PASS' if doc['checks_hold'] else 'FAIL'} checks, {'complete' if doc['complete'] else 'INCOMPLETE'}: "
           f"{doc['overall']['runs_reconciled']}/{doc['overall']['runs_made']} runs reconcile, "
-          f"{doc['overall']['runs_planned']} planned")
+          f"{doc['overall']['runs_planned']} planned", *finished_lines(doc), sep="\n")
     return exit_code(doc)
 
 

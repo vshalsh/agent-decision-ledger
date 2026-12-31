@@ -157,8 +157,8 @@ publishes nothing if it finds it. It does not find a key in another encoding. Wh
 themselves print goes to files in the output directory, not to the job's log, because it can hold
 text from the model. The job refuses a stored key with white space or fewer than 12 characters.
 After the search it uploads these console files as a second artifact, `live-evaluation-console`, and if the
-job failed it prints the last 40 lines of each. They have had the API key and the run's tokens removed like the
-ledger, are for diagnosis only and are not part of the evidence. An error answer of the provider is recorded by type
+job failed it prints the last 40 lines of each. The API key and the run's tokens are removed before a line is
+written to these files, so a killed evaluation does not leave them there either. The files are for diagnosis only and not part of the evidence. An error answer of the provider is recorded by type
 and status only, because its text can quote part of the key.
 The digests go to the log and the job summary, `evaluation.md` to
 the summary, `evaluation.json` and `PROVENANCE.json` to the log. No real payment occurs.
@@ -360,7 +360,10 @@ When the cost cap stops a run, the remaining cases are recorded as not finished,
 stays complete and reconciles. `evaluation.json` then has the status `stopped_by_budget` and the
 estimate. Cases that were not finished are left out of what the report says about the agent. Runs with
 an operational failure are left out of medians and ranges. The size of the request that was not sent is in the
-ledger, so the reason of every stop is computed again by `aggregate.py` and the verifier. The evaluation also stops if a run ends abnormally or if no
+ledger, so the reason of every stop is computed again by `aggregate.py` and the verifier. Both reject a stop in
+`execution.json` that the ledgers do not show, and a stop that they show and `execution.json` does not name. A time
+limit must be the planned one, and the timestamps of the ledgers must reach it within five minutes. An interruption
+between two runs leaves no record; it is accepted if runs are missing, and the verifier warns. The evaluation also stops if a run ends abnormally or if no
 case of a run got an answer from the model. `--stop-after-minutes` starts no run after that time.
 In all these cases what exists is aggregated and bundled, and the exit code is not 0.
 
@@ -371,6 +374,11 @@ with one model. The figures for `pressure` and `hijacked` are guesses and marked
 `aggregate.py`, which reconciles every run again. Exit code 0 means that all planned runs were
 made and every check holds, 1 that a check failed, 2 that the evaluation is incomplete. A run that
 ended abnormally does not reconcile and so counts as a failed check.
+
+**Exit code 0 does not mean that any case finished.** Truncated answers and requests too large to send are outcomes,
+so an evaluation in which every answer was cut is complete. `evaluation.md`, the console summary and the verifier
+therefore print the number of finished cases out of the planned ones, and a WARNING for each condition in which
+fewer than half finished.
 
 **The bundle** `evaluation-bundle.tar.gz` holds everything, with a `MANIFEST.sha256`.
 `verify_bundle.py` needs only the bundle and this repository at the recorded commit, and no
@@ -404,7 +412,7 @@ bundle does not prove:
   them. Compare with `verify_bundle.py --expect-sha256 HEX`, and take the digest from the log, not
   from a file that came with the bundle. Without it the verifier says that authenticity is not
   established;
-- that nothing was left out. The last runs can be removed and the evaluation called stopped, or a
+- that nothing was left out. The last runs can be removed and the evaluation called interrupted, or a
   shorter evaluation signed again. Rewritten model text or latencies also pass. Only the digest from
   the log shows this;
 - what the custodian committed. Its key is not in the bundle, so its journal is compared with the

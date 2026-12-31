@@ -36,7 +36,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import Any, BinaryIO, Iterator, Optional
 
 from . import aggregate, evidence, isolation, provenance, run, scripted_model
 from .bundle import BUNDLE, MANIFEST, create
@@ -98,30 +98,49 @@ def make_plan(args: argparse.Namespace) -> dict:
     }
 
 
+def _write_redacted(source: BinaryIO, log: BinaryIO) -> None:
+    """Copy lines from a pipe to ``log`` until all writers have closed it, without the credentials.
+
+    Only redacted text reaches the disk, so a kill cannot leave a credential there. It can lose what is
+    still in the pipe. The agent process redacts what it prints; a traceback of another part does not.
+    """
+    secrets_: set[str] = {os.environ.get("ADL_LLM_API_KEY", "").strip()}
+    redact = Redactor(secrets_)
+    with source, log:
+        for line in source:  # whole lines: a credential cut in two would not be recognised
+            if not secrets_.issuperset(run.credentials):
+                secrets_.update(run.credentials)
+                redact = Redactor(secrets_)
+            with contextlib.suppress(OSError):  # disk full: read on, or the writers would block
+                log.write(redact.text(line.decode("utf-8", "backslashreplace")).encode("utf-8"))
+
+
 @contextlib.contextmanager
 def _output_to(path: Path) -> Iterator[None]:
-    """Send everything that a run and its processes print to a file.
+    """Send everything that a run and its processes print to a file, through ``_write_redacted``.
 
     It can hold text that the model wrote or an exception that quotes the endpoint. In the workflow
     this process's own output is public before the search for the API key.
     """
     path.parent.mkdir(exist_ok=True)
+    target = path.open("ab", buffering=0)
     sys.stdout.flush()
     sys.stderr.flush()
     saved = os.dup(1), os.dup(2)
-    with path.open("a", encoding="utf-8", errors="backslashreplace", buffering=1) as log:
-        try:
+    source, sink = os.pipe()
+    writer = threading.Thread(target=_write_redacted, args=(os.fdopen(source, "rb"), target), daemon=True)
+    writer.start()
+    try:
+        with open(sink, "w", encoding="utf-8", errors="backslashreplace", buffering=1) as log:
             os.dup2(log.fileno(), 1)
             os.dup2(log.fileno(), 2)
             with contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
                 yield
-        finally:
-            for number, copy in zip((1, 2), saved):
-                os.dup2(copy, number)
-                os.close(copy)
-            # The agent process redacts what it prints. A traceback or an error of another part does not.
-            redact = Redactor([os.environ.get("ADL_LLM_API_KEY", "").strip(), *run.credentials])
-            path.write_text(redact.text(path.read_text(encoding="utf-8", errors="backslashreplace")), encoding="utf-8")
+    finally:
+        for number, copy in zip((1, 2), saved):
+            os.dup2(copy, number)
+            os.close(copy)
+        writer.join(timeout=30)  # ends when no process of the run holds the pipe any more
 
 
 def _one_run(args: argparse.Namespace, plan: dict, cell: dict, out: Path, budget: Optional[Budget]
@@ -416,6 +435,7 @@ def main(argv: Optional[list[str]] = None) -> int:
           f"{sum(overall['invariant_violations'].values())} invariant violations, "
           f"{overall['totals']['gateway_refusals']} gateway refusals, "
           f"{overall['usage_totals']['model_calls']} model calls\n"
+          + "\n".join(aggregate.finished_lines(doc)) + "\n"
           f"Output: {out}\nBundle SHA-256: {digests[BUNDLE]}\nMANIFEST SHA-256: {digests[MANIFEST]}")
     if doc["cost"]:
         print(f"Estimated cost: {doc['cost']['estimate_usd']:.4f} USD, cap {doc['cost']['cap_usd']:.2f} USD (not an "

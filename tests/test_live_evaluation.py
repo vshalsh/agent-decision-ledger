@@ -2058,13 +2058,11 @@ def a_cost_stop_claimed(d):
     edit_json(d / "execution.json", lambda doc: doc.update(stopped="cost budget: invented", stopped_by_budget=True))
 
 
-@pytest.mark.xfail(strict=True, reason="DEFECT: a cost stop that no run shows is accepted from execution.json")
 def test_a_cost_stop_that_no_ledger_shows_is_rejected(six, tmp_path):
     """Every run is there and every case finished; only execution.json says that the cost budget ended it."""
     assert failures(edited(six, tmp_path, a_cost_stop_claimed))
 
 
-@pytest.mark.xfail(strict=True, reason="DEFECT: a stop for a request above the size limit is accepted as a cost stop")
 def test_a_cost_stop_for_a_request_that_the_size_rule_refuses_is_rejected(six, tmp_path):
     """The agent checks the size first, so it never records a cost stop with 10**9 bytes. The replay
     accepts it: the last case of an evaluation can be declared stopped, with no other trace."""

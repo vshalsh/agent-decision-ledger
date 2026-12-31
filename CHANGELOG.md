@@ -23,6 +23,9 @@
   policy could allow for the order.
 - The paid workflow ends the evaluation itself before the job's time limit, publishes the console output of the runs
   after the search for the key, and records its attempt, runner image and the hashes of the input files.
+- The verifier rejects a stop in `execution.json` that the ledgers do not show, a cost stop for a request that the
+  size limit refuses first, and a truncated case without a cut answer. Report, console and verifier print
+  finished out of planned cases, with a warning below half. Console files are redacted while they are written.
 - No live result is part of this change.
 
 ## Unreleased — governed refunds reference integration

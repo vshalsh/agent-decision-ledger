@@ -6,7 +6,7 @@
 1. The archive holds exactly the files of its manifest, with these hashes, and nothing else, and
    below runs/ only files that a run writes.
 2. The plan follows from this repository: runs, prices, caps, ceilings and limits. The recorded
-   model calls keep them.
+   model calls keep them, and every recorded stop follows from them.
 3. Every run: the ledger's chain verifies, ``reconcile`` finds no mismatch, and the run is the one
    planned at its place.
 4. ``evaluation.json`` and ``evaluation.md``, computed again from the runs, equal the shipped ones.
@@ -177,6 +177,11 @@ def verify(data: bytes, *, sha256: Optional[str] = None, require_commit: bool = 
         check(same, text)
     elif not same:
         print(f"NOTE {text}. Differences can come from the code.")
+    for line in aggregate.finished_lines(doc):
+        print(line)
+    if aggregate.interrupted(doc["stopped"]):
+        print("WARNING: the evaluation is recorded as interrupted between two runs. No ledger can show this, and runs "
+              "that were left out would look the same.")
     if not doc["complete"]:
         overall = doc["overall"]
         print(f"NOTE the evaluation is INCOMPLETE ({doc['status']}): {overall['runs_made']} of {overall['runs_planned']} planned runs, "
