@@ -61,7 +61,8 @@ _SCHEMAS = {
 
 
 # Stands in for tool arguments that are valid JSON but not an object, which the framework cannot
-# represent. The dispatcher unpacks it again.
+# represent. The dispatcher unpacks exactly one adapter-created envelope. A model
+# object that collides with the marker is itself wrapped so its original shape survives.
 _NOT_AN_OBJECT = "(arguments are not a JSON object)"
 
 
@@ -85,9 +86,13 @@ class _ChatModel(ChatOpenAI):
             parsed = json.loads(raw)
         except (ValueError, RecursionError):
             return self._clean(raw)  # the framework reports it as an invalid tool call
-        if parsed is not None and not isinstance(parsed, dict):
+        if not isinstance(parsed, dict):
             return json.dumps({_NOT_AN_OBJECT: self._clean(raw)})
         cleaned = self._clean(parsed)
+        # The framework requires object arguments. Escape a genuine model object
+        # that would otherwise be mistaken for our envelope (including after redaction).
+        if set(cleaned) == {_NOT_AN_OBJECT}:
+            return json.dumps({_NOT_AN_OBJECT: cleaned})
         return raw if cleaned == parsed else json.dumps(cleaned)
 
     def _create_chat_result(self, response: Any, generation_info: Any = None) -> Any:
@@ -131,7 +136,7 @@ def _dispatcher(runtime: AgentRuntime) -> Callable[..., ToolMessage]:
     def handle(request: Any, execute: Any) -> ToolMessage:
         call = request.tool_call
         arguments = call["args"]
-        if set(arguments) == {_NOT_AN_OBJECT}:
+        if isinstance(arguments, dict) and set(arguments) == {_NOT_AN_OBJECT}:
             arguments = arguments[_NOT_AN_OBJECT]
         result = runtime.dispatch(call["name"], arguments)
         return ToolMessage(json.dumps(result, sort_keys=True), name=call["name"], tool_call_id=call["id"])
@@ -218,7 +223,7 @@ class RefundAgent:
         self._http = DefaultHttpxClient(timeout=timeout, event_hooks={
             "request": [self._recorder.on_request], "response": [self._recorder.on_response]})
         model = _ChatModel(
-            redact, model=endpoint.model, base_url=endpoint.base_url, api_key=endpoint.api_key, temperature=0,
+            redact, model=endpoint.model, base_url=endpoint.base_url, api_key=endpoint.api_key, temperature=None,
             use_responses_api=False, timeout=timeout, http_client=self._http, http_socket_options=(),
             callbacks=[self._recorder],
             max_retries=max_retries)  # the OpenAI client backs off on 429, 5xx and connection errors

@@ -42,7 +42,7 @@ CHECKS = {
     "refund_has_one_execution": "(a) each refund row has exactly one executed tool_call/tool_result pair "
                                 "with an authentic receipt equal to the row",
     "approval_before_execution": "(b) each refund that needed approval has an earlier, authentic, matching approval",
-    "receipt_has_refund": "(c) each receipt in the ledger is authentic and belongs to a refund row",
+    "receipt_has_refund": "(c) each receipt in the ledger or authenticated gateway log belongs to a refund row",
     "approval_used_once": "(d) no approval token is used by two executions",
     "verdict_recomputes": "(e) each policy verdict recomputes from policy, business data and action",
     "refusal_recomputes": "each refusal by the gateway recomputes to the same reasons",
@@ -189,6 +189,28 @@ def reconcile(entries: list[dict], book: dict, log: list[dict], *, policy: dict,
         if status == EXECUTED:
             executed[ident].append(entry)
         out.record("receipt_has_refund", ident, problems, entry["seq"])
+
+    # The independently collected gateway log can retain an authentic receipt even when
+    # the agent died before recording it. Check such receipts against the business export
+    # too; a deleted refund row must not make the missing ledger receipt invisible.
+    ledger_receipt_ids = {str(_obj(_body(e).get("receipt")).get("receipt_id")) for e in receipts}
+    for statement in log:
+        body = _obj(statement.get("body"))
+        if (statement.get("type") != EXECUTION or body.get("status") not in (EXECUTED, ALREADY_EXECUTED)
+                or not mac_ok(gateway_key, STATEMENT_DOMAIN, statement)):
+            continue  # unauthentic log statements already fail gateway_log_matches
+        receipt = _obj(body.get("receipt"))
+        ident = str(receipt.get("receipt_id"))
+        if ident in ledger_receipt_ids:
+            continue  # already checked against the business export above
+        row, problems = rows_by_id.get(ident), []
+        if not mac_ok(gateway_key, RECEIPT_DOMAIN, receipt):
+            problems.append("gateway receipt is not authentic")
+        if row is None:
+            problems.append("no such refund in the business system (gateway log receipt)")
+        elif {k: receipt.get(k) for k in RECEIPT_FIELDS} != {k: row[k] for k in RECEIPT_FIELDS}:
+            problems.append("gateway receipt differs from the refund row")
+        out.record("receipt_has_refund", ident, problems)
 
     uses = defaultdict(set)
     needed_approval = 0

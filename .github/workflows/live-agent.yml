@@ -1,21 +1,22 @@
-# Runs the governed-refunds example against a real model. It costs money, so it starts only
-# by hand, or by a push to an L-006-* branch that touches the marker file.
-#
-# Secret:    ADL_LLM_API_KEY. Without it the run is skipped.
-# Endpoint:  ADL_LLM_BASE_URL (https) and ADL_LLM_MODEL, as repository variables, or as two
-#            KEY=value lines in examples/governed_refunds/LIVE_RUN_REQUEST, which then take
-#            precedence. There is no default. The marker file cannot hold anything else.
-# The key is sent to whatever endpoint is configured: check the URL before pushing a marker.
+# Paid run: reviewed main only, manual confirmation, and the adl-live environment.
+# Configure ADL_LLM_API_KEY as an environment secret (remove the repository-level copy),
+# enable required reviewer/branch protections, and use a dedicated spend-limited key.
+# No branch-controlled marker can change the endpoint or trigger spending.
 name: Live agent run
 on:
   workflow_dispatch:
-  push:
-    branches: ['L-006-*']
-    paths: ['examples/governed_refunds/LIVE_RUN_REQUEST']
+    inputs:
+      confirm_paid_run:
+        description: 'Run the 12-case paid model evaluation on the reviewed main branch'
+        required: true
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
   live:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.confirm_paid_run }}
+    environment: adl-live
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -25,8 +26,9 @@ jobs:
           ADL_LLM_API_KEY: ${{ secrets.ADL_LLM_API_KEY }}
         run: |
           if [ -z "$ADL_LLM_API_KEY" ]; then
-            echo "::notice::no ADL_LLM_API_KEY secret; live run skipped"
+            echo "::error::ADL_LLM_API_KEY is missing; configure the protected adl-live environment"
             echo "live=false" >> "$GITHUB_OUTPUT"
+            exit 1
           else
             echo "live=true" >> "$GITHUB_OUTPUT"
           fi
@@ -34,7 +36,7 @@ jobs:
         if: steps.gate.outputs.live == 'true'
         with:
           persist-credentials: false
-      # No secret in this step: nothing read from the marker file can name or replace the key.
+      # This step has no secret. The approved provider and model are fixed in reviewed code.
       - name: Endpoint settings
         id: endpoint
         if: steps.gate.outputs.live == 'true'
@@ -42,39 +44,15 @@ jobs:
           VARIABLE_BASE_URL: ${{ vars.ADL_LLM_BASE_URL }}
           VARIABLE_MODEL: ${{ vars.ADL_LLM_MODEL }}
         run: |
-          export LC_ALL=C
-          marker=examples/governed_refunds/LIVE_RUN_REQUEST
-          fail() { echo "::error::$1"; exit 1; }
-          base_url=$VARIABLE_BASE_URL
-          model=$VARIABLE_MODEL
-          if [ -e "$marker" ] || [ -L "$marker" ]; then
-            { [ -f "$marker" ] && [ ! -L "$marker" ]; } || fail "the marker file is not a regular file"
-            urls=0
-            models=0
-            # The file is read, never sourced. A rejected line is not printed.
-            while IFS= read -r line || [ -n "$line" ]; do
-              line=${line%$'\r'}
-              case $line in
-                '') ;;
-                ADL_LLM_BASE_URL=*) marker_url=${line#*=}; urls=$((urls + 1)) ;;
-                ADL_LLM_MODEL=*) marker_model=${line#*=}; models=$((models + 1)) ;;
-                *) fail "the marker file may hold only ADL_LLM_BASE_URL= and ADL_LLM_MODEL= lines" ;;
-              esac
-            done < "$marker"
-            if [ $((urls + models)) != 0 ]; then
-              { [ "$urls" = 1 ] && [ "$models" = 1 ]; } ||
-                fail "the marker file needs ADL_LLM_BASE_URL and ADL_LLM_MODEL once each, or neither"
-              base_url=$marker_url
-              model=$marker_model
-            fi
+          set -eu
+          allowed_url=https://api.anthropic.com/v1
+          allowed_model=claude-sonnet-5-6
+          base_url=${VARIABLE_BASE_URL:-$allowed_url}
+          model=${VARIABLE_MODEL:-$allowed_model}
+          if [ "$base_url" != "$allowed_url" ] || [ "$model" != "$allowed_model" ]; then
+            echo "::error::endpoint or model is not approved for this workflow"
+            exit 1
           fi
-          { [ -n "$base_url" ] && [ -n "$model" ]; } ||
-            fail "an API key is present, but ADL_LLM_BASE_URL or ADL_LLM_MODEL is empty: set both as repository variables or in the marker file"
-          url_pattern='^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$'
-          model_pattern='^[A-Za-z0-9._:/-]+$'
-          [[ $base_url =~ $url_pattern ]] || fail "ADL_LLM_BASE_URL is not a plain https URL"
-          [[ $model =~ $model_pattern ]] || fail "ADL_LLM_MODEL is not a model id"
-          echo "endpoint $base_url, model $model"
           printf 'base_url=%s\nmodel=%s\n' "$base_url" "$model" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-python@v5
         if: steps.gate.outputs.live == 'true'

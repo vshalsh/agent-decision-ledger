@@ -114,6 +114,23 @@ python -m examples.governed_refunds.run --model live
 python -m examples.governed_refunds.run --model live --approver interactive
 ```
 
+### Paid GitHub Actions evaluation
+
+The `Live agent run` workflow is manual-only and runs on reviewed `main` when
+`confirm_paid_run` is true. It requires the `adl-live` environment. Before enabling it,
+the repository owner must create that environment, restrict deployments to `main`,
+enable reviewer approval where available, and store a dedicated spend-limited
+`ADL_LLM_API_KEY` there (remove the repository-level copy). The workflow uses the
+approved endpoint `https://api.anthropic.com/v1` and model `claude-sonnet-5-6`;
+variables, if set, must match these exactly. Changes to the provider require reviewed
+workflow code, not a marker file. The API request omits temperature and top_p so the
+provider's supported defaults apply. Local CLI users can still choose an
+OpenAI-compatible endpoint and model explicitly.
+
+The public artifact excludes throwaway keys and checks for accidental API-key disclosure.
+It preserves a report of verification performed in the runner, not independently
+recomputable HMAC authentication without the run's keys. No real payment occurs.
+
 Scripts for `scripted:NAME`:
 
 | Name | What it does |
@@ -131,7 +148,7 @@ failed, 2 a usage or operational error. A run in which the model or the framewor
 any case exits 2 even if the evidence reconciles, because an endpoint that never answers
 would otherwise look like success.
 
-A run also exits 2 if a process dies or it is interrupted (Ctrl-C or SIGTERM). It then still
+A run also exits 2 if a process dies or it is interrupted (Ctrl-C, SIGTERM or SIGHUP). It then still
 collects the ledger, the custody journal, the keys (unless `--discard-keys`) and the business
 data with the gateway's log. The last two are read from a copy of the gateway's database after
 the services have stopped, not through the auditor endpoint. `abnormal_end` in `run.json` says

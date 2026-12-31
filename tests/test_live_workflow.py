@@ -18,7 +18,7 @@ pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="the workflow ru
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = (ROOT / ".github" / "workflows" / "live-agent.yml").read_text(encoding="utf-8")
 MARKER = "examples/governed_refunds/LIVE_RUN_REQUEST"
-URL, MODEL = "https://api.example.com/v1/", "vendor-model-4.5"
+URL, MODEL = "https://api.anthropic.com/v1", "claude-sonnet-5-6"
 
 
 def step(name):
@@ -54,94 +54,72 @@ def settings(tmp_path, marker=None, url="", model=""):
     return bash("Endpoint settings", tmp_path, VARIABLE_BASE_URL=url, VARIABLE_MODEL=model)
 
 
-@pytest.mark.parametrize("key, live", [("", "false"), ("sk-something", "true")])
-def test_gate(tmp_path, key, live):
+@pytest.mark.parametrize("key, live, expected_code", [("", "false", 1), ("sk-something", "true", 0)])
+def test_gate(tmp_path, key, live, expected_code):
     code, text, values = bash("Check for an API key", tmp_path, ADL_LLM_API_KEY=key)
-    assert code == 0 and values == {"live": live}
-    assert ("live run skipped" in text) is (not key) and (not key or key not in text)
+    assert code == expected_code and values == {"live": live}
+    assert ("is missing" in text) is (not key) and (not key or key not in text)
 
 
-def test_no_default_endpoint_is_written_into_the_workflow():
-    assert "openai.com" not in WORKFLOW
-    assert "vars.ADL_LLM_BASE_URL ||" not in WORKFLOW and "vars.ADL_LLM_MODEL ||" not in WORKFLOW
+def test_paid_run_is_manual_reviewed_main_and_protected():
+    triggers = WORKFLOW.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
+    assert "workflow_dispatch:" in triggers and "push:" not in triggers and "pull_request:" not in triggers
+    assert "type: boolean" in triggers and "default: false" in triggers
+    assert "github.event_name == 'workflow_dispatch'" in WORKFLOW
+    assert "github.ref == 'refs/heads/main'" in WORKFLOW
+    assert "&& inputs.confirm_paid_run" in WORKFLOW
+    assert "environment: adl-live" in WORKFLOW
+    assert "persist-credentials: false" in WORKFLOW
+    assert not (ROOT / MARKER).exists()
 
 
-@pytest.mark.parametrize("url, model", [("", ""), (URL, ""), ("", MODEL)])
-def test_empty_settings_fail_with_a_clear_message(tmp_path, url, model):
+@pytest.mark.parametrize("url, model", [("", ""), (URL, ""), ("", MODEL), (URL, MODEL)])
+def test_only_approved_endpoint_and_model(tmp_path, url, model):
     code, text, values = settings(tmp_path, url=url, model=model)
-    assert code == 1 and values == {} and "is empty" in text
-
-
-@pytest.mark.parametrize("marker", [None, "", "\n\n"])
-def test_repository_variables(tmp_path, marker):
-    code, text, values = settings(tmp_path, marker, url=URL, model=MODEL)
     assert code == 0, text
     assert values == {"base_url": URL, "model": MODEL}
 
 
 @pytest.mark.parametrize("marker", [
-    f"ADL_LLM_BASE_URL={URL}\nADL_LLM_MODEL={MODEL}\n", f"ADL_LLM_MODEL={MODEL}\nADL_LLM_BASE_URL={URL}",
-    f"ADL_LLM_BASE_URL={URL}\r\nADL_LLM_MODEL={MODEL}\r\n",
-], ids=["plain", "reordered-no-newline", "crlf"])
-def test_marker_file(tmp_path, marker):
-    code, text, values = settings(tmp_path, marker, url="https://other.example", model="other")
-    assert code == 0, text
-    assert values == {"base_url": URL, "model": MODEL}
-
-
-@pytest.mark.parametrize("url, model", [
-    ("https://host.example:8443/a/b", "org/model:free"), ("https://10.0.0.1", "m"),
+    "", "ADL_LLM_BASE_URL=https://other.example/v1\nADL_LLM_MODEL=other\n",
+    "ADL_LLM_API_KEY=sk-planted\n", "PATH=/tmp\n", "live=true\n",
+    "ADL_LLM_BASE_URL=$(touch pwned)\n",
 ])
-def test_accepted_values(tmp_path, url, model):
-    code, text, values = settings(tmp_path, f"ADL_LLM_BASE_URL={url}\nADL_LLM_MODEL={model}\n")
-    assert code == 0 and values == {"base_url": url, "model": model}, text
-
-
-GOOD = f"ADL_LLM_BASE_URL={URL}\nADL_LLM_MODEL={MODEL}\n"
-
-
-@pytest.mark.parametrize("marker", [
-    GOOD + "ADL_LLM_API_KEY=sk-planted\n", "ADL_LLM_API_KEY=sk-planted\n", GOOD + "PATH=/tmp\n",
-    GOOD + "live=true\n", GOOD + "# comment\n", GOOD + f"ADL_LLM_MODEL={MODEL}\n", f"ADL_LLM_MODEL={MODEL}\n",
-    f"ADL_LLM_BASE_URL={URL}\n", f" {GOOD}", f"export {GOOD}",
-])
-def test_marker_with_anything_else_is_refused(tmp_path, marker):
+def test_marker_cannot_redirect_paid_run(tmp_path, marker):
     code, text, values = settings(tmp_path, marker, url=URL, model=MODEL)
-    assert code == 1 and values == {}, text
-    assert "sk-planted" not in text
+    assert code == 0 and values == {"base_url": URL, "model": MODEL}
+    assert "sk-planted" not in text and not (tmp_path / "pwned").exists()
 
 
 @pytest.mark.parametrize("url", [
-    "http://api.example.com/v1", "https://", "https://user:pw@example.com", "https://example.com@evil.test",
-    "https://example.com/v1?key=1", "https://example.com/#x", "https://exa mple.com", "ftp://example.com",
+    "https://other.example/v1", "https://api.anthropic.com.evil.test/v1",
+    "https://api.anthropic.com@evil.test/v1", "https://api.anthropic.com:8443/v1",
+    "https://api.anthropic.com/v1/", "https://api.anthropic.com/v1?key=1",
+    "https://api.anthropic.com/v1#x", "http://api.anthropic.com/v1",
+    "https://", "https://user:pw@example.com", "https://exa mple.com", "ftp://example.com",
     "https://example.com/$(touch pwned)", "https://example.com/`touch pwned`", "https://example.com;touch pwned",
-    "",
+    "https://api.anthropic.com/v1\nmodel=other",
 ])
 def test_bad_urls(tmp_path, url):
-    for given in ({"marker": f"ADL_LLM_BASE_URL={url}\nADL_LLM_MODEL={MODEL}\n"}, {"url": url, "model": MODEL}):
-        code, _, values = settings(tmp_path, **given)
-        assert code == 1 and values == {}
+    code, text, values = settings(tmp_path, url=url, model=MODEL)
+    assert code == 1 and values == {} and "not approved" in text
     assert not (tmp_path / "pwned").exists()
 
 
-@pytest.mark.parametrize("model", ["a b", "$(touch pwned)", "a;b", "a=b", "mod\u00e8le", "", "a\tb"])
+@pytest.mark.parametrize("model", ["other-model", "a b", "$(touch pwned)", "a;b", "a=b", "mod\u00e8le",
+                                      "a\tb", "m\nlive=true"])
 def test_bad_models(tmp_path, model):
-    code, _, values = settings(tmp_path, f"ADL_LLM_BASE_URL={URL}\nADL_LLM_MODEL={model}\n")
-    assert code == 1 and values == {}
+    code, text, values = settings(tmp_path, url=URL, model=model)
+    assert code == 1 and values == {} and "not approved" in text
     assert not (tmp_path / "pwned").exists()
 
 
-def test_a_newline_in_a_variable_cannot_add_an_output(tmp_path):
-    code, _, values = settings(tmp_path, url=URL, model="m\nlive=true")
-    assert code == 1 and values == {}
-
-
-def test_marker_that_is_a_link_is_refused(tmp_path):
-    (tmp_path / "real").write_text(GOOD)
+def test_marker_that_is_a_link_has_no_effect(tmp_path):
+    (tmp_path / "real").write_text("ADL_LLM_BASE_URL=https://other.example/v1")
     (tmp_path / MARKER).parent.mkdir(parents=True)
     (tmp_path / MARKER).symlink_to(tmp_path / "real")
     code, text, values = settings(tmp_path)
-    assert code == 1 and values == {} and "not a regular file" in text
+    assert code == 0 and values == {"base_url": URL, "model": MODEL}
 
 
 def test_key_is_given_only_to_the_steps_that_need_it():

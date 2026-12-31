@@ -292,8 +292,9 @@ def run(args: argparse.Namespace, out: Path, work: Path) -> int:
                     **environment, **dict(zip(ENDPOINT, (base_url, model_key, model_name)))}))
             if agent.returncode:
                 problems.append(f"the agent process failed with exit status {agent.returncode}")
-        except KeyboardInterrupt:  # also SIGTERM, see main
-            problems.append("the run was interrupted while the agent process was working")
+        except KeyboardInterrupt as exc:  # also SIGTERM/SIGHUP, see main
+            problems.append("the run was interrupted while the agent process was working"
+                            + (f": {exc}" if str(exc) else ""))
         attempt("ledger", lambda: evidence.take(agent_home / "ledger.jsonl", ledger_path))
         export = attempt("gateway export", GatewayClient(gateway[0], gateway_tokens["auditor_token"]).export)
         verification["adl_verify"] = _adl("verify", str(ledger_path))
@@ -347,7 +348,7 @@ def run(args: argparse.Namespace, out: Path, work: Path) -> int:
         "model": {"mode": "live" if live else "scripted", "script": None if live else script,
                   "description": "language model behind the configured endpoint" if live else
                   f"no language model: a scripted HTTP server ({scripted_model.SCRIPTS[script][0]})",
-                  "requested": model_name, "base_url": base_url, "temperature": 0,
+                  "requested": model_name, "base_url": base_url, "temperature": None,
                   "returned": sorted({c["model_returned"] for r in results for c in r["calls"] if c["model_returned"]}),
                   "system_prompt_sha256": raw["system_prompt_sha256"] if raw else None},
         "approver": {"mode": args.approver, "description": "a scripted lookup table in the gateway, not a person"
@@ -423,8 +424,8 @@ def _rescue(args: argparse.Namespace, out: Path, work: Path, exc: BaseException)
     print(f"ERROR abnormal end, partial evidence is in {out}", file=sys.stderr)
 
 
-def _terminated(*_: object) -> None:
-    raise KeyboardInterrupt("terminated")
+def _terminated(signum: int, _frame: object) -> None:
+    raise KeyboardInterrupt(signal.Signals(signum).name)
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -468,7 +469,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     out = Path(args.out or f"runs/governed-refunds-{time.strftime('%Y%m%dT%H%M%S')}").resolve()
     previous = os.umask(0o077)  # every output file is owner-only
     main_thread = threading.current_thread() is threading.main_thread()
-    handler = signal.signal(signal.SIGTERM, _terminated) if main_thread else None
+    handlers = {sig: signal.signal(sig, _terminated) for sig in (signal.SIGTERM, signal.SIGHUP)} \
+        if main_thread else {}
     try:
         out.mkdir(parents=True)
         with tempfile.TemporaryDirectory(prefix="adl-refunds-") as temporary:
@@ -482,8 +484,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 2
     finally:
         os.umask(previous)
-        if main_thread:
-            signal.signal(signal.SIGTERM, handler)
+        for sig, handler in handlers.items():
+            signal.signal(sig, handler)
 
 
 if __name__ == "__main__":

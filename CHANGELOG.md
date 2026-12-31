@@ -13,6 +13,11 @@
   directory, recovers its database at start, keeps denials across restarts, and refuses an
   action for another case than the request. The agent's credentials are redacted from model
   responses before anything is recorded.
+- Reference-integration corrections: omit unsupported sampling parameters; reject and
+  record model-supplied internal argument-marker collisions; compare receipts also
+  with authenticated gateway-log evidence when the ledger is incomplete; recover
+  available evidence on SIGHUP. Paid Actions runs are manual, main-only, explicitly
+  confirmed, tied to the approved provider/model and the protected deployment environment.
 - Added the optional extra `live` with pinned versions for this example (Python 3.11+). The
   library is unchanged and still has no dependencies.
 

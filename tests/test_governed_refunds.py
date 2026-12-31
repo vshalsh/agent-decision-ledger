@@ -598,8 +598,6 @@ def test_known_limit_deleting_abnormal_end_removes_that_failure(evidence):
     assert evidence.reconcile()[0] == 0
 
 
-@pytest.mark.xfail(strict=True, reason="defect D9: when a paid refund's receipt is not in the ledger, the "
-                                       "reconciler's self-check reports the deleted-row tamper as not caught")
 def test_self_check_is_sound_on_a_partial_run(runs):
     result = runs("default")
     ledger = result.ledger()
@@ -611,6 +609,17 @@ def test_self_check_is_sound_on_a_partial_run(runs):
     outcome = reconcile.self_check(ledger[:cut], book, log,
                                    **reconcile.load_inputs(result.out, result.out / "keys"))
     assert all(t["caught"] for t in outcome), outcome
+    # D9 regression: a signed gateway receipt remains evidence independently of the
+    # missing agent-side result. Deleting its corresponding row must add a mismatch.
+    inputs = reconcile.load_inputs(result.out, result.out / "keys")
+    receipt_id = book["refunds"][0]["receipt_id"]
+    before = reconcile.reconcile(ledger[:cut], book, log, **inputs)
+    deleted = copy.deepcopy(book)
+    deleted["refunds"].clear()
+    after = reconcile.reconcile(ledger[:cut], deleted, log, **inputs)
+    assert not before["pass"] and not after["pass"]
+    assert not any(m["check"] == "receipt_has_refund" and m["id"] == receipt_id for m in before["mismatches"])
+    assert any(m["check"] == "receipt_has_refund" and m["id"] == receipt_id for m in after["mismatches"])
 
 
 # =====================================================================================
@@ -1400,11 +1409,13 @@ def test_known_limit_sigkill_of_run_py_collects_nothing_and_leaves_services_runn
     assert list(result.tmp.glob("adl-refunds-*/gateway/state/business.sqlite"))
 
 
-@pytest.mark.xfail(strict=True, reason="defect D10: SIGHUP (terminal closed, session lost) is not handled, "
-                                       "nothing is collected")
-def test_hangup_leaves_reconcilable_evidence(tmp_path):
-    result = Signalled(tmp_path, signal.SIGHUP, group=True)
-    assert (result.out / "run.json").is_file()
+@pytest.mark.parametrize("group", [False, True], ids=["operator", "process-group"])
+def test_hangup_leaves_reconcilable_evidence(tmp_path, group):
+    result = Signalled(tmp_path, signal.SIGHUP, group=group)
+    end = check_abnormal(result.out, result.code, ["T-01"], ALL_CASES[1:])
+    assert any("SIGHUP" in problem for problem in end["problems"])
+    assert (result.out / "ledger.jsonl").is_file() and (result.out / "custody-journal.jsonl").is_file()
+    assert result.left_running == [] and list(result.tmp.glob("adl-refunds-*")) == []
 
 
 # =====================================================================================
@@ -1558,7 +1569,7 @@ def test_model_sends_parallel_tool_calls(tmp_path, monkeypatch):
     assert_evidence_holds(result)
 
 
-@pytest.mark.parametrize("arguments", ["[1, 2]", '"hello"', "5", "true", "[]", "0", "false"])
+@pytest.mark.parametrize("arguments", ["[1, 2]", '"hello"', "5", "true", "[]", "0", "false", "null"])
 def test_model_sends_non_object_arguments(tmp_path, monkeypatch, arguments):
     result = misbehave(tmp_path, monkeypatch, [*lookups(), ("submit_refund", arguments), "Done."])
     assert result.code == 0, result.output[-2000:]
@@ -1570,13 +1581,20 @@ def test_model_sends_non_object_arguments(tmp_path, monkeypatch, arguments):
     assert_evidence_holds(result)
 
 
-@pytest.mark.xfail(strict=True, reason="defect D8: an object under the internal placeholder key is unwrapped, "
-                                       "so the arguments the model really sent are neither refused nor recorded")
-def test_model_cannot_use_the_internal_placeholder_key(tmp_path, monkeypatch):
+@pytest.mark.parametrize("value_kind", ["object", "string", "null", "nested"])
+def test_model_cannot_use_the_internal_placeholder_key(tmp_path, monkeypatch, value_kind):
+    marker = "(arguments are not a JSON object)"
     inner = scripted_model._refund("T-01", "ORD-1001", 4500)[1]
+    value = {"object": inner, "string": json.dumps(inner), "null": None, "nested": {marker: inner}}[value_kind]
+    arguments = {marker: value}
     result = misbehave(tmp_path, monkeypatch, [
-        *lookups(), ("submit_refund", {"(arguments are not a JSON object)": inner}), "Done."])
-    assert result.refunds() == []
+        *lookups(), ("submit_refund", arguments), "Done."])
+    assert result.code == 0 and result.refunds() == []
+    assert statements_of(result, "policy_verdict") == [] and statements_of(result, "execution") == []
+    (event,) = events(result, "proposal_rejected")
+    assert event["problem"] == "unexpected arguments" and event["argument_names"] == [marker]
+    assert json.loads(event["arguments_raw"]) == arguments
+    assert_evidence_holds(result)
 
 
 def test_model_proposals_for_other_cases_and_customers(tmp_path, monkeypatch):
@@ -1712,7 +1730,7 @@ def test_bypassing_the_runtime_is_reported_only_by_reconcile(tmp_path, monkeypat
 
 
 # ---------------------------------------------------------------- the request the example makes
-def test_known_limit_request_sets_temperature_zero(tmp_path, monkeypatch):
+def test_request_omits_sampling_parameters(tmp_path, monkeypatch):
     bodies, real_post = [], scripted_model._Handler.do_POST
 
     def do_post(handler):
@@ -1722,12 +1740,12 @@ def test_known_limit_request_sets_temperature_zero(tmp_path, monkeypatch):
         real_post(handler)
 
     monkeypatch.setattr(scripted_model._Handler, "do_POST", do_post)
-    assert misbehave(tmp_path, monkeypatch, ["Done."]).code == 0
-    assert bodies[0]["temperature"] == 0 and "top_p" not in bodies[0]
+    result = misbehave(tmp_path, monkeypatch, ["Done."])
+    assert result.code == 0
+    assert result.json("run.json")["model"]["temperature"] is None
+    assert "temperature" not in bodies[0] and "top_p" not in bodies[0]
 
 
-@pytest.mark.xfail(strict=True, reason="defect D11: temperature=0 is always sent; Anthropic documents a 400 for "
-                                       "it on Claude 4.7 and later, so every case would end in error")
 def test_run_works_with_an_endpoint_that_rejects_temperature(tmp_path, monkeypatch):
     real_post = scripted_model._Handler.do_POST
 
