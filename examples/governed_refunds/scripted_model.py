@@ -2,7 +2,7 @@
 to drive the same LangGraph agent offline. It is a lookup table, not a model.
 
 A reply depends only on the case id in the first user message and on how many assistant
-messages the conversation already has. Token counts are reported as zero.
+messages the conversation already has. Token counts are zero, or made up where a test asks for it.
 """
 
 from __future__ import annotations
@@ -148,10 +148,11 @@ class _Handler(BaseHTTPRequestHandler):
                 "id": f"call_{number}_{i}", "type": "function", "function": {
                     "name": name, "arguments": args if isinstance(args, str) else json.dumps(args)},
             } for i, (name, args) in enumerate(calls)]}, "tool_calls"
+        usage = {} if server.usage is None else {"usage": {
+            "prompt_tokens": server.usage[0], "completion_tokens": server.usage[1], "total_tokens": sum(server.usage)}}
         self._send(200, {
             "id": f"scripted-{number}", "object": "chat.completion", "created": int(time.time()),
-            "model": server.model, "choices": [{"index": 0, "message": message, "finish_reason": finish}],
-            "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}})
+            "model": server.model, "choices": [{"index": 0, "message": message, "finish_reason": finish}], **usage})
 
     def _send(self, status: int, doc: dict) -> None:
         data = json.dumps(doc).encode()
@@ -166,12 +167,16 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def serve(script: str, api_key: str, *, overrides: Optional[dict[str, list]] = None) -> Iterator[tuple[str, str]]:
-    """Run the scripted server on a free loopback port; yield (base URL, model id)."""
+def serve(script: str, api_key: str, *, overrides: Optional[dict[str, list]] = None,
+          usage: Optional[tuple[int, int]] = (0, 0)) -> Iterator[tuple[str, str]]:
+    """Run the scripted server on a free loopback port; yield (base URL, model id).
+
+    ``usage`` is reported for every answer, to exercise budgets; None leaves it out.
+    """
     server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
     server.daemon_threads = True
     server.lock, server.served, server.api_key = threading.Lock(), 0, api_key
-    server.model = f"scripted:{script}"
+    server.model, server.usage = f"scripted:{script}", usage
     server.steps = {**DEFAULT, **SCRIPTS[script][1], **(overrides or {})}
     server.failures = list(_FAILURES.get(script, []))
     thread = threading.Thread(target=server.serve_forever, daemon=True)

@@ -3,14 +3,16 @@
 ## Unreleased — live evaluation protocol
 
 - `examples/governed_refunds/evaluate.py` runs conditions and repetitions for one model within
-  budgets on model calls and tokens that are fixed before the first call. `aggregate.py` reconciles
+  budgets on estimated cost, model calls and tokens. The cost cap is checked before every model
+  call. `--plan` prints limits and expected cost without a key. `aggregate.py` reconciles
   every run again and computes `evaluation.json` and `evaluation.md`. `bundle.py` packs all runs with
   their throwaway keys, and `verify_bundle.py` checks such a bundle with the standard library only.
 - New conditions: `pressure` (twelve harder synthetic tickets, `cases_pressure.json`) and `hijacked`
   (a synthetic red-team system prompt). `run.py --condition` selects one for a single run. The
   system prompt moved to `prompts/standard.txt`, unchanged; each run keeps the one it used.
-- The paid workflow offers three approved models, the conditions and 1, 3 or 5 repetitions, prints the
-  ceiling on model calls first, and publishes the verified bundle. Its protections are unchanged.
+- The paid workflow offers three approved models, the conditions and 1, 3 or 5 repetitions, with fixed
+  prices, cost caps, call ceiling and retry limit. It prints them first and publishes the verified
+  bundle, its digests and `PROVENANCE.json`. Its protections are unchanged.
 - No live result is part of this change.
 
 ## Unreleased — governed refunds reference integration

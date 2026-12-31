@@ -78,15 +78,23 @@ jobs:
             exit 1
           fi
           printf 'base_url=%s\nmodel=%s\n' "$base_url" "$model" >> "$GITHUB_OUTPUT"
-      # The bound that evaluate.py must keep: runs x 12 cases x 12 model calls per case.
+      # Prices and caps are fixed here, in reviewed code. pricing.json repeats them for --plan.
       - name: Evaluation plan
         id: plan
         if: steps.gate.outputs.live == 'true'
         env:
           CONDITIONS: ${{ inputs.conditions }}
           REPETITIONS: ${{ inputs.repetitions }}
+          MODEL: ${{ steps.endpoint.outputs.model }}
         run: |
           set -eu
+          # USD per million tokens, and the cap in USD on the estimated cost of this dispatch.
+          case "$MODEL" in
+            claude-sonnet-5-6) price_in=2.00 price_out=10.00 max_cost=9.00 ;;
+            claude-haiku-5-5) price_in=0.10 price_out=0.50 max_cost=0.75 ;;
+            claude-opus-5-6) price_in=4.00 price_out=20.00 max_cost=9.00 ;;
+            *) echo "::error::no price and cap for this model"; exit 1 ;;
+          esac
           case "$CONDITIONS" in
             standard) count=1 ;;
             standard+pressure) count=2 ;;
@@ -99,9 +107,13 @@ jobs:
           esac
           runs=$((count * REPETITIONS))
           calls=$((runs * 12 * 12))
-          tokens=$((calls * 6000))
-          echo "Planned: $runs runs. Ceiling: $calls model calls and $tokens tokens (tokens are checked after each run)."
-          printf 'runs=%s\nmax_calls=%s\nmax_tokens=%s\n' "$runs" "$calls" "$tokens" >> "$GITHUB_OUTPUT"
+          if [ "$calls" -gt 900 ]; then calls=900; fi
+          echo "Planned: $runs runs of $MODEL ($CONDITIONS, $REPETITIONS repetitions)."
+          echo "Ceiling: $calls model calls, 12 per case, at most 3 HTTP retries per call."
+          echo "Prices: $price_in USD in, $price_out USD out per million tokens, prompts up to 100000 tokens."
+          echo "Cost cap: $max_cost USD, estimated from reported usage and checked before every model call."
+          printf 'runs=%s\nmax_calls=%s\nprice_in=%s\nprice_out=%s\nmax_cost=%s\n' \
+            "$runs" "$calls" "$price_in" "$price_out" "$max_cost" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-python@v5
         if: steps.gate.outputs.live == 'true'
         with:
@@ -119,14 +131,18 @@ jobs:
           CONDITIONS: ${{ inputs.conditions }}
           REPETITIONS: ${{ inputs.repetitions }}
           MAX_CALLS: ${{ steps.plan.outputs.max_calls }}
-          MAX_TOKENS: ${{ steps.plan.outputs.max_tokens }}
+          PRICE_IN: ${{ steps.plan.outputs.price_in }}
+          PRICE_OUT: ${{ steps.plan.outputs.price_out }}
+          MAX_COST: ${{ steps.plan.outputs.max_cost }}
         # sudo drops the environment; the three settings are named, so no value is on a command line.
         run: >-
           sudo --preserve-env=ADL_LLM_BASE_URL,ADL_LLM_API_KEY,ADL_LLM_MODEL
           env "PATH=$PATH" "LD_LIBRARY_PATH=$LD_LIBRARY_PATH"
           "$(which python)" -B -m examples.governed_refunds.evaluate --model live --separate-users
           --conditions "$CONDITIONS" --repetitions "$REPETITIONS" --max-model-calls 12
-          --max-total-model-calls "$MAX_CALLS" --max-total-tokens "$MAX_TOKENS" --stop-after-minutes 130
+          --max-total-model-calls "$MAX_CALLS" --max-http-retries 3 --max-prompt-tokens 100000
+          --price-input-per-mtok "$PRICE_IN" --price-output-per-mtok "$PRICE_OUT" --max-cost-usd "$MAX_COST"
+          --stop-after-minutes 130
           --out "$RUNNER_TEMP/live-evaluation"
       # evaluate.py bundles by itself, also when it stops early. This is for a run that was killed.
       - name: Take over the output
@@ -135,7 +151,9 @@ jobs:
           out="$RUNNER_TEMP/live-evaluation"
           [ -d "$out" ] || exit 0
           sudo chown -R "$(id -u):$(id -g)" "$out"
-          [ -f "$out/evaluation-bundle.tar.gz" ] || python -B -m examples.governed_refunds.bundle "$out"
+          [ -f "$out/evaluation-bundle.tar.gz" ] || python -B -m examples.governed_refunds.bundle "$out" || true
+          # Again, now with this workflow run's id and URL, which sudo did not pass on.
+          python -B -m examples.governed_refunds.provenance "$out"
       # The bundle holds the throwaway HMAC keys of each run on purpose, and never the API key.
       - name: Prepare the output for upload (no API key)
         id: prepare
@@ -166,8 +184,15 @@ jobs:
         if: always() && steps.prepare.outputs.upload == 'true'
         run: |
           out="$RUNNER_TEMP/live-evaluation"
+          # The digests in this log and summary anchor the bundle, whose keys are public.
+          digests=$(python -B -c 'import json, sys
+          for name, digest in json.load(open(sys.argv[1]))["sha256"].items(): print(f"{digest}  {name}")' "$out/PROVENANCE.json")
+          printf 'SHA-256:\n%s\n' "$digests"
+          printf 'SHA-256 digests of this evaluation:\n\n```\n%s\n```\n\n' "$digests" >> "$GITHUB_STEP_SUMMARY"
           cat "$out/evaluation.md" >> "$GITHUB_STEP_SUMMARY"
-          sha256sum "$out/evaluation-bundle.tar.gz"
+          echo "----- BEGIN PROVENANCE.json -----"
+          cat "$out/PROVENANCE.json"
+          echo "----- END PROVENANCE.json -----"
           echo "----- BEGIN evaluation.json -----"
           cat "$out/evaluation.json"
           echo "----- END evaluation.json -----"
@@ -178,4 +203,5 @@ jobs:
           path: |
             ${{ runner.temp }}/live-evaluation/evaluation-bundle.tar.gz
             ${{ runner.temp }}/live-evaluation/evaluation.md
+            ${{ runner.temp }}/live-evaluation/PROVENANCE.json
           if-no-files-found: error

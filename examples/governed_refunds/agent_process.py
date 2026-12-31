@@ -17,6 +17,7 @@ from decision_ledger.custody import CustodyClient
 from decision_ledger.errors import LedgerError
 
 from .agent import SYSTEM_PROMPT, Endpoint, RefundAgent
+from .budget import Budget
 from .common import Redactor, digest
 from .gateway_client import GatewayClient, GatewayError
 from .runtime import AgentRuntime
@@ -38,6 +39,8 @@ def main() -> int:
     parser.add_argument("--ledger-id", required=True)
     parser.add_argument("--max-model-calls", type=int, default=12)
     parser.add_argument("--system-prompt", type=Path, help="file with the system prompt (default: prompts/standard.txt)")
+    parser.add_argument("--max-http-retries", type=int, default=6)
+    parser.add_argument("--budget", type=json.loads, help="fields of budget.Budget as JSON")
     args = parser.parse_args()
     # The endpoint is configured by ADL_LLM_* alone, and nothing is sent to a tracing service.
     for name in [n for n in os.environ if n.startswith("OPENAI_")]:
@@ -55,7 +58,8 @@ def main() -> int:
             custody=CustodyClient(args.custody_url, os.environ.pop("ADL_CUSTODY_TOKEN")), ledger_id=args.ledger_id,
             redact=redact)
         agent = RefundAgent(runtime, Endpoint.from_environment(), redact=redact, max_model_calls=args.max_model_calls,
-                            system_prompt=prompt)
+                            system_prompt=prompt, max_retries=args.max_http_retries,
+                            budget=Budget(**args.budget) if args.budget else None)
         results = []
         for ticket in tickets:
             result = agent.run_case(ticket)

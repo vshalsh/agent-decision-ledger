@@ -1,6 +1,6 @@
 """Check an evaluation bundle, given only the archive and this repository.
 
-    python -m examples.governed_refunds.verify_bundle evaluation-bundle.tar.gz [--sha256 HEX] [--require-commit]
+    python -m examples.governed_refunds.verify_bundle evaluation-bundle.tar.gz [--expect-sha256 HEX] [--require-commit]
 
 1. The archive holds exactly the files of its manifest, with these hashes, and nothing else.
 2. Every run: the ledger's chain verifies and ``reconcile`` finds no mismatch.
@@ -145,7 +145,7 @@ def verify(data: bytes, *, sha256: Optional[str] = None, require_commit: bool = 
     if not doc["complete"]:
         overall = doc["overall"]
         print(f"NOTE the evaluation is INCOMPLETE: {overall['runs_made']} of {overall['runs_planned']} planned runs, "
-              f"{overall['cases_with_error']} cases with a model error. {doc['stopped'] or ''}".rstrip())
+              f"{overall['cases_not_finished']} cases not finished. {doc['stopped'] or ''}".rstrip())
     if doc["notice"]:
         print(f"NOTE {doc['notice']}")
     return results
@@ -154,7 +154,7 @@ def verify(data: bytes, *, sha256: Optional[str] = None, require_commit: bool = 
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("bundle", type=Path)
-    parser.add_argument("--sha256", help="fail unless the archive has this SHA-256")
+    parser.add_argument("--expect-sha256", help="fail unless the archive has this SHA-256")
     parser.add_argument("--require-commit", action="store_true",
                         help="fail unless this checkout and the evaluation are at the same commit, both unmodified")
     args = parser.parse_args(argv)
@@ -163,10 +163,14 @@ def main(argv: Optional[list[str]] = None) -> int:
     except OSError as exc:
         print(f"ERROR {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
-    results = verify(data, sha256=args.sha256, require_commit=args.require_commit)
+    results = verify(data, sha256=args.expect_sha256, require_commit=args.require_commit)
     for ok, text in results:
         print(f"{'PASS' if ok else 'FAIL'} {text}")
     passed = all(ok for ok, _ in results)
+    try:
+        print(f"MANIFEST SHA-256 {hashlib.sha256(unpack(data)[MANIFEST]).hexdigest()}")
+    except (BadBundle, KeyError):
+        pass  # already reported
     print(f"{'PASS' if passed else 'FAIL'} bundle {args.bundle.name}, SHA-256 {hashlib.sha256(data).hexdigest()}")
     return 0 if passed else 1
 

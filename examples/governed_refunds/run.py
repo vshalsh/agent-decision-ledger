@@ -38,6 +38,7 @@ from decision_ledger.custody import CustodyClient
 from decision_ledger.errors import LedgerError
 
 from . import evidence, isolation, scripted_model
+from .budget import STOPPED
 from .common import digest, iso
 from .conditions import CONDITIONS
 from .gateway_client import GatewayClient, GatewayError
@@ -264,7 +265,8 @@ def run(args: argparse.Namespace, out: Path, work: Path) -> int:
     model_key = os.environ["ADL_LLM_API_KEY"].strip() if live else secrets.token_urlsafe(24)
     model = nullcontext(tuple(os.environ[n].strip() for n in (ENDPOINT[0], ENDPOINT[2]))) if live else \
         scripted_model.serve(script, model_key,
-                             overrides=scripted_model.HIJACKED if condition.red_team and script == "default" else None)
+                             overrides=scripted_model.HIJACKED if condition.red_team and script == "default" else None,
+                             usage=args.scripted_usage)
     # The agent sees the tickets, not what the cases file says about acceptable results.
     tickets = processes.give("agent", "tickets.json", json.dumps(
         [{k: c[k] for k in ("case_id", "customer_id", "message")} for c in cases]).encode())
@@ -295,7 +297,9 @@ def run(args: argparse.Namespace, out: Path, work: Path) -> int:
                 [sys.executable, "-m", "examples.governed_refunds.agent_process", "--tickets", tickets,
                  "--gateway-url", gateway[0], "--gateway-timeout", "3600" if interactive else "30",
                  "--custody-url", custody_url, "--ledger-id", ledger_id,
-                 "--max-model-calls", str(args.max_model_calls), "--system-prompt", prompt],
+                 "--max-model-calls", str(args.max_model_calls), "--system-prompt", prompt,
+                 "--max-http-retries", str(args.max_http_retries),
+                 *(["--budget", args.budget] if args.budget else [])],
                 stdin=subprocess.DEVNULL, **processes.options("agent", {
                     **environment, **dict(zip(ENDPOINT, (base_url, model_key, model_name)))}))
             if agent.returncode:
@@ -350,7 +354,7 @@ def run(args: argparse.Namespace, out: Path, work: Path) -> int:
     verification["agent_process_holds_no_service_module"] = {
         "pass": not raw["service_modules_loaded"], "loaded": raw["service_modules_loaded"]} if raw else {
         "pass": False, "note": "not known: the run ended abnormally"}
-    incomplete = [r["case_id"] for r in results if r["ended_because"].startswith("error:")]
+    incomplete = [r["case_id"] for r in results if r["ended_because"].startswith(("error:", STOPPED))]
     evidence.write_json(out / "run.json", {
         "kind": "reference integration, synthetic business system",
         "abnormal_end": _abnormal_end(problems, cases, entries) if problems else None,
@@ -377,6 +381,7 @@ def run(args: argparse.Namespace, out: Path, work: Path) -> int:
         "python": platform.python_version(), "platform": platform.platform(),
         "packages": {name: package_version(name) for name in PACKAGES},
         "policy_sha256": digest(policy), "cases_sha256": digest(cases), "max_model_calls_per_case": args.max_model_calls,
+        "max_http_retries_per_call": args.max_http_retries, "budget_at_start": json.loads(args.budget or "null"),
         "timing_note": "perf_counter seconds in the agent process, around the calls. 'model' includes HTTP retries "
                        "and their back-off. 'gateway' and 'approval' are HTTP round trips on loopback."
                        + ("" if live else " 'model' measures the scripted server and says nothing about a model."),
@@ -412,7 +417,7 @@ def run(args: argparse.Namespace, out: Path, work: Path) -> int:
             verification[n]["exit_code"] == 0 for n in ("adl_verify", "adl_custody_verify", "adl_report"))):
         return 1
     if incomplete:
-        print(f"ERROR incomplete run: the model or framework failed in {', '.join(incomplete)}", file=sys.stderr)
+        print(f"ERROR incomplete run: the model or framework failed, or the budget ended, in {', '.join(incomplete)}", file=sys.stderr)
         return 2
     return 0
 
@@ -439,6 +444,13 @@ def _terminated(signum: int, _frame: object) -> None:
     raise KeyboardInterrupt(signal.Signals(signum).name)
 
 
+def _usage(text: str) -> Optional[tuple[int, int]]:
+    if text == "none":
+        return None
+    tokens_in, tokens_out = map(int, text.split(","))
+    return tokens_in, tokens_out
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--model", default="scripted", help="'live', or 'scripted[:NAME]' with NAME one of "
@@ -459,6 +471,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--cases", help="use this case set instead of the condition's")
     parser.add_argument("--policy", default=str(DEFAULT_POLICY))
     parser.add_argument("--max-model-calls", type=int, default=12, help="bound per case (default: 12)")
+    parser.add_argument("--max-http-retries", type=int, default=6, help="bound per model call (default: 6)")
+    parser.add_argument("--budget", help="set by evaluate.py: state of the cost budget, as JSON")
+    parser.add_argument("--scripted-usage", type=_usage, default=(0, 0), metavar="IN,OUT",
+                        help="made-up token counts for the scripted model to report per call, or 'none'")
     args = parser.parse_args(argv)
 
     mode, colon, script = args.model.partition(":")

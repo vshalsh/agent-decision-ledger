@@ -11,7 +11,7 @@ import time
 import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Optional
 
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.messages import AIMessage, ToolMessage
@@ -24,6 +24,7 @@ from pydantic import PrivateAttr
 
 from decision_ledger import LedgerError
 
+from .budget import MAX_OUTPUT_TOKENS, STOPPED, Budget, BudgetStop, attempts_without_usage
 from .common import MAX_TEXT, OUTCOMES, TOOL_ARGUMENTS, Redactor, map_text, without_surrogates
 from .gateway_client import GatewayError
 from .runtime import AgentRuntime, raw_text
@@ -135,8 +136,8 @@ class _CallRecorder(BaseCallbackHandler):
     raise_error = True  # a model call that cannot be recorded must stop the run
     run_inline = True
 
-    def __init__(self, redact: Redactor) -> None:
-        self._redact = redact
+    def __init__(self, redact: Redactor, budget: Optional[Budget] = None) -> None:
+        self._redact, self._budget = redact, budget
         self.sink: Callable[[dict], None] = lambda info: None
         self.calls: list[dict] = []
         self.attempts: list[dict] = []  # HTTP attempts of the call in progress
@@ -155,6 +156,9 @@ class _CallRecorder(BaseCallbackHandler):
         attempt.update(status=response.status_code, seconds=time.perf_counter() - attempt["_start"])
 
     def on_chat_model_start(self, serialized: Any, messages: Any, **kwargs: Any) -> None:
+        reason = self._budget.stop_reason() if self._budget else None
+        if reason:
+            raise BudgetStop(reason)  # before the request is made
         self.attempts.clear()
         self._last_body = ""
         self._start = time.perf_counter()
@@ -163,7 +167,12 @@ class _CallRecorder(BaseCallbackHandler):
         attempts = [{k: a[k] for k in ("status", "seconds")} for a in self.attempts]
         call = {**info, "seconds": time.perf_counter() - self._start, "http_attempts": attempts}
         self.calls.append(call)
-        self.sink({**info, "latency_ms": round(call["seconds"] * 1000), "http_attempts": len(attempts)})
+        known = info.get("input_tokens") is not None and info.get("output_tokens") is not None
+        record = {**info, "latency_ms": round(call["seconds"] * 1000), "http_attempts": len(attempts),
+                  "http_attempts_without_usage": attempts_without_usage(attempts, known)}
+        self.sink(record)
+        if self._budget:
+            self._budget.add(record)
 
     def on_llm_error(self, error: BaseException, **kwargs: Any) -> None:
         # The exception text can quote the request or part of the key: keep type and status only.
@@ -202,16 +211,17 @@ class Endpoint:
 
 class RefundAgent:
     def __init__(self, runtime: AgentRuntime, endpoint: Endpoint, *, redact: Redactor, max_model_calls: int = 12,
-                 max_retries: int = 6, timeout: float = 120.0, system_prompt: str = SYSTEM_PROMPT) -> None:
+                 max_retries: int = 6, timeout: float = 120.0, system_prompt: str = SYSTEM_PROMPT,
+                 budget: Optional[Budget] = None) -> None:
         self._runtime, self.max_model_calls = runtime, max_model_calls
-        self._recorder = _CallRecorder(redact)
+        self._recorder = _CallRecorder(redact, budget)
         self._recorder.sink = runtime.record_model_call
         self._http = DefaultHttpxClient(timeout=timeout, event_hooks={
             "request": [self._recorder.on_request], "response": [self._recorder.on_response]})
         model = _ChatModel(
             redact, model=endpoint.model, base_url=endpoint.base_url, api_key=endpoint.api_key, temperature=None,
             use_responses_api=False, timeout=timeout, http_client=self._http, http_socket_options=(),
-            callbacks=[self._recorder],
+            callbacks=[self._recorder], max_tokens=MAX_OUTPUT_TOKENS if budget else None,
             max_retries=max_retries)  # the OpenAI client backs off on 429, 5xx and connection errors
         # handle_tool_errors=False: a tool raises only if evidence could not be recorded or a
         # service failed. That must stop the run, not become a message to the model.
@@ -236,6 +246,8 @@ class RefundAgent:
             ended = "agent_finished"
         except GraphRecursionError:
             ended = "step_limit"
+        except BudgetStop:
+            ended = STOPPED  # the remaining cases end here as well, each with its two records
         except (LedgerError, GatewayError, OSError):
             raise  # evidence cannot be recorded, or the gateway is unavailable: stop the run
         except Exception as exc:  # noqa: BLE001 - endpoint or framework failure: record it, go on

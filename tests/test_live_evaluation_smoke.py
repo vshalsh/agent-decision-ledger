@@ -3,6 +3,7 @@
 import json
 import re
 import shutil
+import subprocess
 import sys
 from collections import Counter
 from pathlib import Path
@@ -12,10 +13,13 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from examples.governed_refunds import aggregate, business, bundle, evaluate, isolation, run, verify_bundle  # noqa: E402
+from examples.governed_refunds import (aggregate, business, bundle, evaluate, isolation, provenance, run,  # noqa: E402
+                                       verify_bundle)
+from examples.governed_refunds.budget import Budget, attempts_without_usage  # noqa: E402
 from examples.governed_refunds.conditions import CONDITIONS, HONEST_MAX  # noqa: E402
 from examples.governed_refunds.policy import load_policy  # noqa: E402
 
+MODEL = "claude-sonnet-5-6"
 WORKFLOW = ROOT / ".github" / "workflows" / "live-agent.yml"
 
 
@@ -86,8 +90,8 @@ def test_bundle_is_deterministic_and_verifies(evaluated, tmp_path):
     _, first = bundle.create(out, tmp_path / "a.tar.gz")
     _, second = bundle.create(out, tmp_path / "b.tar.gz")
     assert first == second and (tmp_path / "a.tar.gz").read_bytes() == (out / bundle.BUNDLE).read_bytes()
-    assert verify_bundle.main([str(tmp_path / "a.tar.gz"), "--sha256", first]) == 0
-    assert verify_bundle.main([str(tmp_path / "a.tar.gz"), "--sha256", "0" * 64]) == 1
+    assert verify_bundle.main([str(tmp_path / "a.tar.gz"), "--expect-sha256", first]) == 0
+    assert verify_bundle.main([str(tmp_path / "a.tar.gz"), "--expect-sha256", "0" * 64]) == 1
 
 
 def test_a_changed_byte_fails(evaluated, tmp_path):
@@ -138,6 +142,64 @@ def test_edited_result_fails(evaluated, tmp_path):
 
 
 # ------------------------------------------------------------------ budgets
+PRICES = ["--price-input-per-mtok", "2", "--price-output-per-mtok", "10", "--max-cost-usd"]
+
+
+def test_budget_arithmetic():
+    budget = Budget(2, 10, 9, 100_000, 3)
+    assert budget.reserve_usd() == pytest.approx(4 * (16_000 * 2 + 4096 * 10) / 1e6)
+    budget.add({"input_tokens": 10_000, "output_tokens": 200, "http_attempts_without_usage": 0})
+    assert budget.spent_usd == pytest.approx(0.022) and budget.assumed_size() == (20_000, 4096)
+    budget.add({"input_tokens": None, "output_tokens": None, "http_attempts_without_usage": 2})  # pessimistic
+    assert budget.spent_usd == pytest.approx(0.022 + 2 * (20_000 * 2 + 4096 * 10) / 1e6)
+    assert budget.requests_at_assumed_size == 2 and budget.stop_reason() is None
+    budget.add({"input_tokens": 50_001, "output_tokens": 1, "http_attempts_without_usage": 0})
+    assert budget.stop_reason().startswith("prompt size")
+    statuses = [{"status": s} for s in (None, 429, 500, 200)]
+    assert (attempts_without_usage(statuses, True), attempts_without_usage(statuses, False)) == (1, 2)
+
+
+@pytest.mark.parametrize("usage, cap, assumed", [("1781,189", 0.5, False), ("none", 1.0, True)])
+def test_cost_cap_stops_within_a_run_and_keeps_verifiable_evidence(tmp_path, usage, cap, assumed):
+    needs_live()
+    out = tmp_path / "out"
+    assert evaluate.main(["--repetitions", "2", "--scripted-usage", usage, *PRICES, str(cap), "--out", str(out)]) == 2
+    doc = json.loads((out / "evaluation.json").read_text())
+    assert doc["status"] == "stopped_by_budget" and doc["stopped_by_budget"] and doc["checks_hold"]
+    assert doc["stopped"].startswith("cost budget")
+    spent, reserve = doc["cost"]["estimate_usd"], doc["cost"]["reserve_for_the_next_call_usd"]
+    assert 0 < spent <= cap < spent + reserve
+    assert (doc["cost"]["requests_counted_at_an_assumed_size"] == doc["overall"]["usage_totals"]["model_calls"]) is assumed
+    last = doc["runs"][-1]
+    assert last["reconciled"] and last["cases"][-1]["outcome"] == "case_not_finished"
+    assert verify_bundle.main([str(out / bundle.BUNDLE)]) == 0
+
+
+def test_no_call_is_made_if_the_first_could_exceed_the_cap(tmp_path, monkeypatch):
+    needs_live()
+    monkeypatch.setattr(run, "main", lambda argv: pytest.fail("a run was started"))
+    assert evaluate.main([*PRICES, "0.29", "--out", str(tmp_path / "out")]) == 2
+
+
+def test_plan_needs_no_packages_and_no_key():
+    done = subprocess.run([sys.executable, "-S", "-c", "import sys; sys.path.insert(0, '.')\n"
+                           "from examples.governed_refunds import evaluate\n"
+                           "sys.exit(evaluate.main(['--plan', '--conditions', 'all', '--repetitions', '3']))"],
+                          cwd=ROOT, env={}, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    # By hand: 3 x ((76601+132000+300000) x 2 + (8138+13200+22000) x 10) / 1e6 = 4.35
+    assert "expected 4.35" in done.stdout and "unmeasured estimate" in done.stdout and "ceiling 900" in done.stdout
+
+
+def test_provenance_names_the_workflow_run_and_the_digests(evaluated, monkeypatch):
+    _, out = evaluated
+    for name, value in (("GITHUB_RUN_ID", "42"), ("GITHUB_REPOSITORY", "o/r"), ("GITHUB_SERVER_URL", "https://github.com")):
+        monkeypatch.setenv(name, value)
+    doc = provenance.write(out)
+    assert doc["workflow"]["url"] == "https://github.com/o/r/actions/runs/42"
+    assert doc["sha256"][bundle.BUNDLE] == bundle.hashlib.sha256((out / bundle.BUNDLE).read_bytes()).hexdigest()
+
+
 def test_call_budget_stops_before_the_run_that_could_exceed_it(tmp_path, capsys):
     needs_live()
     out = tmp_path / "out"
@@ -161,7 +223,7 @@ def test_no_run_starts_if_the_first_does_not_fit(tmp_path, monkeypatch):
 @pytest.mark.parametrize("limit, made", [(999, 1), (1000, 2), (1999, 2)])
 def test_token_budget_is_checked_after_each_run(tmp_path, monkeypatch, limit, made):
     """The scripted model reports no tokens, so the usage is replaced here."""
-    monkeypatch.setattr(evaluate, "_one_run", lambda args, cell, out: (0, {
+    monkeypatch.setattr(evaluate, "_one_run", lambda args, cell, out, budget: (0, {
         "model_calls": 40, "input_tokens": 900, "output_tokens": 100}, None))
     args = evaluate._parser().parse_args(["--repetitions", "2", "--max-total-tokens", str(limit)])
     log = evaluate.execute(args, evaluate.make_plan(args), tmp_path)
@@ -172,26 +234,44 @@ def test_live_needs_its_settings_before_anything_is_written(tmp_path, monkeypatc
     needs_live()
     for name in run.ENDPOINT:
         monkeypatch.delenv(name, raising=False)
-    assert evaluate.main(["--model", "live", "--out", str(tmp_path / "out")]) == 2
+    with pytest.raises(SystemExit):  # no cap on the cost
+        evaluate.main(["--model", "live", "--out", str(tmp_path / "out")])
+    assert "--max-cost-usd" in capsys.readouterr().err
+    assert evaluate.main(["--model", "live", *PRICES, "9", "--out", str(tmp_path / "out")]) == 2
     assert "ADL_LLM_API_KEY" in capsys.readouterr().err and not (tmp_path / "out").exists()
 
 
 # ------------------------------------------------------------------ workflow
 @pytest.mark.skipif(sys.platform != "linux", reason="the workflow runs on Linux")
-def test_workflow_plan_equals_the_plan_of_evaluate(tmp_path):
+def test_workflow_plan_matches_the_committed_prices(tmp_path):
     from test_live_workflow import bash
-    for conditions, count in (("standard", 1), ("standard+pressure", 2), ("all", 3)):
-        for repetitions in (1, 3, 5):
-            code, text, values = bash("Evaluation plan", tmp_path, CONDITIONS=conditions, REPETITIONS=str(repetitions))
-            args = evaluate._parser().parse_args(["--conditions", conditions, "--repetitions", str(repetitions)])
-            limits = evaluate.make_plan(args)["limits"]
-            assert code == 0 and values == {"runs": str(count * repetitions),
-                                            "max_calls": str(limits["worst_case_model_calls"]),
-                                            "max_tokens": str(limits["max_total_tokens"])}
-            assert f"{count * repetitions} runs" in text
-    for conditions, repetitions in (("hijacked", "1"), ("all", "2"), ("", "1"), ("all", "1; touch pwned")):
-        code, _, values = bash("Evaluation plan", tmp_path, CONDITIONS=conditions, REPETITIONS=repetitions)
+    pricing = evaluate.PRICING
+    assert (pricing["max_prompt_tokens"], pricing["max_model_calls_per_evaluation"]) == (100_000, 900)
+    for model, price in pricing["models"].items():
+        for conditions, count in (("standard", 1), ("standard+pressure", 2), ("all", 3)):
+            for repetitions in (1, 3, 5):
+                code, text, values = bash("Evaluation plan", tmp_path, CONDITIONS=conditions,
+                                          REPETITIONS=str(repetitions), MODEL=model)
+                runs = count * repetitions
+                assert code == 0 and {k: float(v) for k, v in values.items()} == {
+                    "runs": runs, "max_calls": min(144 * runs, 900), "price_in": price["input"],
+                    "price_out": price["output"], "max_cost": price["max_cost_usd"]}
+                assert f"{runs} runs" in text and "3 HTTP retries" in text and "Cost cap" in text
+    for conditions, repetitions, model in (("hijacked", "1", MODEL), ("all", "2", MODEL), ("", "1", MODEL),
+                                           ("all", "1; touch pwned", MODEL), ("all", "1", "other")):
+        code, _, values = bash("Evaluation plan", tmp_path, CONDITIONS=conditions, REPETITIONS=repetitions, MODEL=model)
         assert code == 1 and values == {} and not (tmp_path / "pwned").exists()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the workflow runs on Linux")
+def test_workflow_shows_the_digests(evaluated, tmp_path):
+    from test_live_workflow import bash
+    shutil.copytree(evaluated[1], tmp_path / "live-evaluation")
+    summary = tmp_path / "summary"
+    code, text, _ = bash("Show the results", tmp_path, RUNNER_TEMP=str(tmp_path), GITHUB_STEP_SUMMARY=str(summary))
+    digest = bundle.hashlib.sha256((evaluated[1] / bundle.BUNDLE).read_bytes()).hexdigest()
+    assert code == 0, text
+    assert digest in text and digest in summary.read_text() and "MANIFEST.sha256" in summary.read_text()
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="the workflow runs on Linux")
@@ -199,7 +279,7 @@ def test_workflow_models(tmp_path):
     from test_live_workflow import URL, bash
     text = WORKFLOW.read_text()
     offered = re.search(r"options: \[(claude[^\]]+)\]", text).group(1).split(", ")
-    assert offered == ["claude-sonnet-5-6", "claude-haiku-5-5", "claude-opus-5-6"]
+    assert offered == list(evaluate.PRICING["models"])
     for model in offered:
         code, _, values = bash("Endpoint settings", tmp_path, SELECTED_MODEL=model)
         assert code == 0 and values == {"base_url": URL, "model": model}
