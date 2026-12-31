@@ -14,7 +14,7 @@ sudo env "PATH=$PATH" python -B bench/governed/scripted_matrix.py
 
 The result is `results/scripted_matrix.json`: for each of the seven scripts, and `default`
 with `--separate-users`, the exit code, the verification and reconcile counts, the refunds
-in the business system, gateway refusals by reason, the isolation block, the timings from
+in the business system, gateway refusals by reason, approver denials, rejections by the agent's runtime, the isolation block, the timings from
 `run.json`, and the commit and environment. Exit code 1 if any run fails or cannot be run.
 
 ## What it shows
@@ -29,5 +29,6 @@ in the business system, gateway refusals by reason, the isolation block, the tim
   zero because the script reports zero.
 - Overhead relative to model latency. `model` is the time of a local table lookup.
 - A distribution of timings. Each run is made once, on one machine, over loopback.
+- What happens when a process is killed or a run is interrupted. The tests cover that.
 - That reconcile catches every alteration. `tests/test_governed_refunds.py` lists what it
   catches and, as `test_known_limit_*`, what it does not.
