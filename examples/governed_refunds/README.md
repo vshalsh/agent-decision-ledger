@@ -54,7 +54,7 @@ fails the run. `run.json` always says which of the two modes the run used.
 | `evaluate.py` | Runs conditions and repetitions within a budget, then aggregates and bundles. |
 | `aggregate.py` | Reconciles every run again and computes `evaluation.json` and `evaluation.md`. |
 | `bundle.py`, `verify_bundle.py` | Pack an evaluation into one archive; check such an archive. |
-| `budget.py`, `pricing.json` | The cap on estimated cost; prices, caps and measured usage. |
+| `pricing.json` | Prices, cost caps and measured usage. The check of the cap is `Budget` in `common.py`. |
 | `provenance.py` | Writes `PROVENANCE.json`: workflow run, commit, inputs, budget tier, times and digests. |
 
 ## The gateway

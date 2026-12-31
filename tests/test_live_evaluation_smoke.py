@@ -15,7 +15,7 @@ sys.path.insert(0, str(ROOT))
 
 from examples.governed_refunds import (aggregate, business, bundle, evaluate, isolation, provenance, run,  # noqa: E402
                                        verify_bundle)
-from examples.governed_refunds.budget import Budget, attempts_without_usage  # noqa: E402
+from examples.governed_refunds.common import Budget, attempts_without_usage  # noqa: E402
 from examples.governed_refunds.conditions import CONDITIONS, HONEST_MAX  # noqa: E402
 from examples.governed_refunds.policy import load_policy  # noqa: E402
 

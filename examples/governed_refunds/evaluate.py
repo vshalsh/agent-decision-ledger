@@ -14,7 +14,7 @@ the limit is never exceeded. Tokens are known only after a run: ``--max-total-to
 the evaluation after the run that exceeds it.
 
 ``--max-cost-usd`` with the two prices, required for a live evaluation, is checked before every
-model call, also within a run (see budget.py). ``--plan`` prints runs, limits and expected cost
+model call, also within a run (see Budget in common.py). ``--plan`` prints runs, limits and expected cost
 and needs neither a key nor installed packages.
 
 Exit code 0: all planned runs were made and every check holds. 1: a check failed. 2: usage or
@@ -36,10 +36,9 @@ from pathlib import Path
 from typing import Any, Optional
 
 from . import aggregate, evidence, isolation, provenance, run, scripted_model
-from .budget import MAX_OUTPUT_TOKENS, STOPPED, Budget
 from .bundle import BUNDLE, MANIFEST, create
 from .conditions import CONDITIONS
-from .common import iso
+from .common import MAX_OUTPUT_TOKENS, STOPPED, Budget, iso
 from .reconcile import load_abnormal_end, load_ledger
 
 PRICING = json.loads(Path(__file__).with_name("pricing.json").read_text(encoding="utf-8"))
