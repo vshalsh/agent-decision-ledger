@@ -1,0 +1,24 @@
+{
+  "title": "agent-decision-ledger",
+  "description": "A tamper-evident, hash-chained JSONL audit trail for AI agents, with an offline verifier and HTML audit report. Includes the evidence scripts, their committed results and a script that reruns and compares them (REPRODUCING.md).",
+  "upload_type": "software",
+  "version": "0.1.0",
+  "creators": [
+    {
+      "name": "Sharma, Vishal",
+      "orcid": "0009-0000-4684-7790"
+    }
+  ],
+  "license": "MIT",
+  "access_right": "open",
+  "notes": "Correspondence: Vishal Sharma, vishal.im@gmail.com",
+  "keywords": ["ai-agents", "audit", "governance", "hash-chain", "tamper-evident", "ledger"],
+  "related_identifiers": [
+    {
+      "identifier": "https://github.com/vshalsh/agent-decision-ledger",
+      "relation": "isSupplementTo",
+      "resource_type": "software",
+      "scheme": "url"
+    }
+  ]
+}

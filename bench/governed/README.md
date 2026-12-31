@@ -12,6 +12,10 @@ pip install -e '.[live]'
 sudo env "PATH=$PATH" python -B bench/governed/scripted_matrix.py
 ```
 
+This overwrites the committed result; `-o FILE` writes elsewhere, and `scripts/reproduce.py`
+compares a new run with it ([REPRODUCING.md](../../REPRODUCING.md)). The committed file is from
+commit `900619a`. Since `b96b27c` a run records `model.temperature` as `null` instead of `0`.
+
 The result is `results/scripted_matrix.json`: for each of the seven scripts, and `default`
 with `--separate-users`, the exit code, the verification and reconcile counts, the refunds
 in the business system, gateway refusals by reason, approver denials, rejections by the agent's runtime, the isolation block, the timings from

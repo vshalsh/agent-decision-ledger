@@ -14,6 +14,9 @@ python bench/custody/kill9.py      > bench/custody/results/kill9.json        # 5
 python bench/custody/latency.py    > bench/custody/results/latency.json      # about 2 minutes here
 ```
 
+These commands overwrite the committed results. To rerun and compare without touching them, use
+`scripts/reproduce.py` ([REPRODUCING.md](../../REPRODUCING.md)).
+
 Each exits non-zero if a check it makes fails (`latency.py` makes no timing check).
 
 | Script | What it does |

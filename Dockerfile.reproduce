@@ -1,0 +1,34 @@
+# Reruns the committed evidence and compares it (scripts/reproduce.py, REPRODUCING.md).
+# Usually called through scripts/reproduce-in-container.sh. By hand, from the repository root:
+#   docker build --platform linux/amd64 -f Dockerfile.reproduce -t adl-reproduce .
+#   docker run --network none --name r adl-reproduce                          # tier governed
+#   docker run --network none --name r --user root adl-reproduce --tier all   # two-user runs too
+#   docker cp r:/out ./reproduction-output
+#
+# The base image is pinned by exact tag, not by digest: the registry could not be reached when
+# this file was written. A tag can be moved. docs/RELEASE.md has the step that adds the digest.
+# The full image, not -slim: the evidence scripts call git, and one test calls openssl.
+FROM python:3.12.11-bookworm
+
+ENV PYTHONDONTWRITEBYTECODE=1 PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_NO_CACHE_DIR=1
+
+WORKDIR /src
+COPY requirements/ requirements/
+RUN python -m pip install --require-hashes --only-binary :all: \
+        -r requirements/test.lock -r requirements/live.lock \
+    && python -m pip check
+
+# The project itself is not installed: a build would fetch an unpinned setuptools.
+# reproduce.py puts the checkout on PYTHONPATH.
+COPY . .
+RUN chmod -R a+rX /src \
+    && useradd --uid 10001 --create-home reproducer \
+    && install -d -o reproducer -g reproducer -m 0755 /out
+
+# .git is not in the image. The wrapper passes the commit; nothing in the image checks it.
+ARG SOURCE_COMMIT=""
+ENV ADL_SOURCE_COMMIT=$SOURCE_COMMIT
+
+USER reproducer
+ENTRYPOINT ["python", "scripts/reproduce.py", "--out", "/out"]
+CMD ["--tier", "governed"]

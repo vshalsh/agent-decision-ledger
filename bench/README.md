@@ -9,6 +9,10 @@ Run at a clean checkout of the revision you want to evaluate:
 python bench/reproduce_integrity.py . > results.jsonl
 ```
 
+The committed output is `results/integrity.jsonl`, generated at `4ed5839`.
+`scripts/reproduce.py` compares a new run with it and with the numbers below; see
+[REPRODUCING.md](../REPRODUCING.md).
+
 The script generates a deterministic simulated refund-support run, mutates one
 non-terminating byte and the newline in each record (fixed seed 20261230),
 compares ADL with a separate hash-recomputation routine, tests deletion,
