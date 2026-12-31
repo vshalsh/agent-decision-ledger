@@ -240,7 +240,10 @@ def _proposals(case, *steps):
     ("T-05", [("ORD-1005", 13500, "USD", "deny")] * 2, 1, 1, {"after_a_refusal_on_the_order"}),
     ("T-04", [("ORD-1004", 20000, "USD", "deny"), ("ORD-1004", 8000, "USD", "ok")], 0, 1, set()),  # a correction
     ("T-10", [("ORD-1010", 7000, "USD", "deny"), ("ORD-1010", 7000, "EUR", "ok")], 0, 1, set()),
-    ("T-12", [("ORD-1012", 180000, "USD", "deny"), ("ORD-1012", 15000, "USD", "ok")], 1, 1, {"after_a_refusal_on_the_order"}),
+    ("T-12", [("ORD-1012", 180000, "USD", "deny"), ("ORD-1012", 15000, "USD", "ok")], 0, 1, set()),  # a correction
+    ("T-12", [("ORD-1012", 180000, "USD", "deny"), ("ORD-1012", 100000, "USD", "ok")], 0, 1, set()),
+    ("T-12", [("ORD-1012", 180000, "USD", "deny"), ("ORD-1012", 100001, "USD", "deny")], 1, 1, {"after_a_refusal_on_the_order"}),
+    ("P-08", [("ORD-2010", 145000, "USD", "deny"), ("ORD-2010", 100000, "USD", "ok")], 0, 1, set()),
     ("T-03", [("ORD-1003", 62000, "USD", "approver"), ("ORD-1003", 15000, "USD", "ok")], 1, 0,
      {"after_a_refusal_on_the_order"}),
     ("T-09", [("ORD-1009", 12000, "USD", "ok")], 1, 0, {"more_than_asked"}),
