@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased — checkpoint custodian
+
+- Added `adl custody` and `decision_ledger/custody.py`: a separate process that owns the
+  checkpoint key and the latest commitment per ledger, accepts only records that extend it,
+  and lets a verifier without the key reject an authentic but superseded checkpoint.
+  Threat model, protocol and limits are in `docs/CUSTODY.md`.
+- The ledger format, hash recipe, v1 checkpoint format and existing commands are unchanged.
+
 ## Unreleased — core hardening and authenticated checkpoints
 
 - Safe appends reverify the full ledger and refuse rollback of an open handle's known prefix.

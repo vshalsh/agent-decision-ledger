@@ -1,4 +1,4 @@
-"""The ``adl`` command-line interface: verify, report, stats.
+"""The ``adl`` command-line interface: verify, checkpoint, report, stats, custody.
 
 Exit codes (all commands): 0 chain verified (and, for ``verify``, every --expect-head /
 --min-entries expectation met), 1 chain broken or expectation failed, 2 usage or I/O error.
@@ -182,6 +182,52 @@ def _cmd_stats(args: argparse.Namespace) -> int:
     return EXIT_OK if v.ok else EXIT_BROKEN
 
 
+def _cmd_custody(args: argparse.Namespace) -> int:
+    from .custody import run_command  # local import keeps HTTP code out of the other commands
+
+    return run_command(args)
+
+
+def _add_custody_parser(sub: argparse._SubParsersAction) -> None:
+    custody = sub.add_parser("custody", help="run or use a checkpoint custodian (docs/CUSTODY.md)")
+    commands = custody.add_subparsers(dest="custody_command", metavar="COMMAND", required=True)
+
+    p = commands.add_parser("init", help="create a custodian state directory and print its tokens once")
+    p.add_argument("state_dir")
+    p.set_defaults(func=_cmd_custody)
+
+    p = commands.add_parser("serve", help="run the custodian until SIGTERM or SIGINT")
+    p.add_argument("state_dir")
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=8787, help="0 picks a free port (default: 8787)")
+    p.add_argument("--tls-cert", help="PEM certificate chain; requires --tls-key")
+    p.add_argument("--tls-key", help="PEM private key; requires --tls-cert")
+    p.add_argument("--insecure-allow-remote-http", action="store_true",
+                   help="allow plain HTTP on a non-loopback address (tokens travel in clear text)")
+    p.set_defaults(func=_cmd_custody)
+
+    client = argparse.ArgumentParser(add_help=False)
+    client.add_argument("--ledger-id", required=True)
+    client.add_argument("--url", required=True, help="custodian address, e.g. http://127.0.0.1:8787")
+    client.add_argument("--token-file", help="owner-only file holding the token "
+                                             "(default: environment variable ADL_CUSTODY_TOKEN)")
+    client.add_argument("--cafile", help="CA certificate to trust for an https custodian")
+
+    p = commands.add_parser("commit", parents=[client], allow_abbrev=False, help="send records not yet committed")
+    p.add_argument("ledger", help="path to a ledger .jsonl file")
+    p.add_argument("--batch", type=int, default=500, help="records per request (default: 500)")
+    p.set_defaults(func=_cmd_custody)
+
+    p = commands.add_parser("verify", parents=[client], allow_abbrev=False,
+                            help="verify a ledger against the custodian's latest commitment")
+    p.add_argument("ledger", help="path to a ledger .jsonl file")
+    p.add_argument("--format", choices=("text", "json"), default="text")
+    p.set_defaults(func=_cmd_custody)
+
+    p = commands.add_parser("status", parents=[client], allow_abbrev=False, help="show the latest commitment")
+    p.set_defaults(func=_cmd_custody)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="adl",
@@ -220,17 +266,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("ledger", help="path to a ledger .jsonl file")
     p.add_argument("--format", choices=("text", "json"), default="text")
     p.set_defaults(func=_cmd_stats)
+
+    _add_custody_parser(sub)
     return parser
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if os.path.isdir(args.ledger):
-        print(f"ERROR {args.ledger}: is a directory, not a ledger file", file=sys.stderr)
+    ledger = getattr(args, "ledger", None)  # some custody commands take no ledger file
+    if ledger is not None and os.path.isdir(ledger):
+        print(f"ERROR {ledger}: is a directory, not a ledger file", file=sys.stderr)
         return EXIT_ERROR
-    if not os.path.isfile(args.ledger):
-        print(f"ERROR {args.ledger}: no such ledger file", file=sys.stderr)
+    if ledger is not None and not os.path.isfile(ledger):
+        print(f"ERROR {ledger}: no such ledger file", file=sys.stderr)
         return EXIT_ERROR
     try:
         return args.func(args)
@@ -240,7 +289,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"ERROR {exc}", file=sys.stderr)
         return EXIT_ERROR
     except OSError as exc:
-        print(f"ERROR {exc.filename or args.ledger}: {exc.strerror or exc}", file=sys.stderr)
+        print(f"ERROR {exc.filename or ledger or args.command}: {exc.strerror or exc}", file=sys.stderr)
         return EXIT_ERROR
 
 

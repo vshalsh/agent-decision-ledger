@@ -145,6 +145,21 @@ def iter_lines(stream: BinaryIO) -> Iterator[tuple[int, bytes, bool]]:
         yield n, raw[:-1] if terminated else raw, terminated
 
 
+def _lock_shared(stream: BinaryIO) -> None:
+    """Take a shared lock on an open ledger, waiting at most 10s (no-op on non-POSIX)."""
+    if fcntl is None:
+        return
+    deadline = time.monotonic() + 10
+    while True:
+        try:
+            fcntl.flock(stream.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise LedgerLockedError("could not obtain a ledger verification snapshot within 10s")
+            time.sleep(0.01)
+
+
 def verify_file(path: str | os.PathLike, *, collect: bool = False,
                 at_sequence: Optional[int] = None) -> VerifyResult:
     """Verify a consistent snapshot of a ledger (shared lock on POSIX).
@@ -154,16 +169,7 @@ def verify_file(path: str | os.PathLike, *, collect: bool = False,
     """
     path = os.fspath(path)
     with open(path, "rb") as stream:
-        if fcntl is not None:
-            deadline = time.monotonic() + 10
-            while True:
-                try:
-                    fcntl.flock(stream.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    if time.monotonic() >= deadline:
-                        raise LedgerLockedError("could not obtain a ledger verification snapshot within 10s")
-                    time.sleep(0.01)
+        _lock_shared(stream)
         return verify_stream(stream, path, collect=collect, at_sequence=at_sequence)
 
 
