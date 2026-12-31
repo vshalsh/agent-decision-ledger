@@ -1,0 +1,74 @@
+# Runs the governed-refunds example against a real model. It costs money, so it starts only
+# by hand, or by a push to an L-006-* branch that touches the marker file.
+name: Live agent run
+on:
+  workflow_dispatch:
+  push:
+    branches: ['L-006-*']
+    paths: ['examples/governed_refunds/LIVE_RUN_REQUEST']
+permissions:
+  contents: read
+jobs:
+  live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check for an API key
+        id: gate
+        env:
+          ADL_LLM_API_KEY: ${{ secrets.ADL_LLM_API_KEY }}
+        run: |
+          if [ -z "$ADL_LLM_API_KEY" ]; then
+            echo "::notice::no ADL_LLM_API_KEY secret; live run skipped"
+            echo "live=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "live=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.gate.outputs.live == 'true'
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        if: steps.gate.outputs.live == 'true'
+        with:
+          python-version: '3.12'
+      - name: Install
+        if: steps.gate.outputs.live == 'true'
+        run: python -m pip install -e '.[live]'
+      - name: Live run under three user ids
+        if: steps.gate.outputs.live == 'true'
+        env:
+          ADL_LLM_BASE_URL: ${{ vars.ADL_LLM_BASE_URL || 'https://api.openai.com/v1' }}
+          ADL_LLM_MODEL: ${{ vars.ADL_LLM_MODEL }}
+          ADL_LLM_API_KEY: ${{ secrets.ADL_LLM_API_KEY }}
+        # sudo drops the environment; the three settings are named, so no value is on a command line.
+        run: >-
+          sudo --preserve-env=ADL_LLM_BASE_URL,ADL_LLM_API_KEY,ADL_LLM_MODEL
+          env "PATH=$PATH" "LD_LIBRARY_PATH=$LD_LIBRARY_PATH"
+          "$(which python)" -B -m examples.governed_refunds.run --model live --separate-users
+          --discard-keys --out "$RUNNER_TEMP/live-run"
+      - name: Prepare the output for upload (no keys, no API key)
+        id: prepare
+        if: always() && steps.gate.outputs.live == 'true'
+        env:
+          ADL_LLM_API_KEY: ${{ secrets.ADL_LLM_API_KEY }}
+        run: |
+          out="$RUNNER_TEMP/live-run"
+          [ -d "$out" ] || exit 0
+          sudo rm -rf "$out/keys"
+          sudo chown -R "$(id -u):$(id -g)" "$out"
+          # printf is a shell builtin, so the key does not appear in a process list.
+          status=0
+          grep -rqF -f <(printf '%s\n' "$ADL_LLM_API_KEY") "$out" || status=$?
+          if [ "$status" != 1 ]; then
+            echo "::error::the API key is in the output files, or they could not be searched; nothing is uploaded"
+            exit 1
+          fi
+          echo "upload=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.prepare.outputs.upload == 'true'
+        with:
+          name: governed-refunds-live-run
+          path: |
+            ${{ runner.temp }}/live-run
+            !${{ runner.temp }}/live-run/keys/**
