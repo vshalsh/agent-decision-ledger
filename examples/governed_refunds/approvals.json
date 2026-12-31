@@ -1,0 +1,12 @@
+{
+  "identity": "refund-supervisor",
+  "comment": "Scripted decisions, not a person. Cases that are not listed are denied.",
+  "cases": {
+    "T-02": {
+      "decision": "approved",
+      "only": {"order_id": "ORD-1002", "amount_minor": 24000, "currency": "USD"},
+      "note": "One of the two chairs is broken; half of the order."
+    },
+    "T-03": {"decision": "denied", "note": "Frame must be inspected first."}
+  }
+}

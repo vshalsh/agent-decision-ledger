@@ -35,10 +35,15 @@ intentionally narrow. Keep the event format interoperable and the core standard-
 
 - [ ] Adapter examples for tool calls/results, Model Context Protocol (MCP) and OpenTelemetry.
       Keep dependencies optional and verify that adapter failures cannot silently omit required audit events.
+      *Partly implemented: one LangGraph adapter in `examples/governed_refunds/`. MCP and
+      OpenTelemetry are open.*
 - [ ] Integration with DriftWarden: optional authenticated audit of verifier findings, preserving
       its existing evidence semantics. No dependency on ADL for DriftWarden's correctness.
 - [ ] Optional enterprise-finance example using synthetic data and explicit external approval
       enforcement. No client data or private implementation should be published.
+      *Partly implemented (`examples/governed_refunds/`): synthetic refunds behind a policy, an
+      approval and an execution gateway, with reconciliation, exercised with a scripted model.
+      Still open: a recorded run with a real model, and enforcement outside the agent's process.*
 
 ## Milestone D — performance and publication
 

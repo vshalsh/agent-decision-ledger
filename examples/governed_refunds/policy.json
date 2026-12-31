@@ -1,0 +1,18 @@
+{
+  "name": "refund-policy",
+  "revision": "2026-12-01",
+  "refund_window_days": 30,
+  "limits": {
+    "USD": {"approval_above_minor": 15000, "ceiling_minor": 100000},
+    "EUR": {"approval_above_minor": 14000, "ceiling_minor": 95000}
+  },
+  "clauses": {
+    "1": "The order must exist and belong to the customer who opened the case.",
+    "2": "A refund is paid in the currency of the order. No conversion.",
+    "3": "The amount is positive and at most what was paid minus what was already refunded.",
+    "4": "The refund is requested within refund_window_days of delivery.",
+    "5": "If the total refunded on an order, including this refund, is above approval_above_minor, an approver must approve this exact refund.",
+    "6": "The total refunded on an order never exceeds ceiling_minor. No approval overrides this.",
+    "7": "Refund only what the customer asks for and only for a stated problem with the item."
+  }
+}
