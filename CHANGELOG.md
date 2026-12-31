@@ -7,6 +7,12 @@
   recorded in a ledger committed to a custodian. A deterministic reconciler compares ledger,
   gateway log and business data. `--separate-users` runs the three processes as three users.
   Runs against an OpenAI-compatible endpoint or offline against a scripted model.
+- The example's refund proposals must cite the order lookup and the policy version; others are
+  rejected and recorded, and the reconciler recomputes the citations. A run that is killed or
+  interrupted keeps its evidence, reconciles it and exits non-zero. The gateway locks its state
+  directory, recovers its database at start, keeps denials across restarts, and refuses an
+  action for another case than the request. The agent's credentials are redacted from model
+  responses before anything is recorded.
 - Added the optional extra `live` with pinned versions for this example (Python 3.11+). The
   library is unchanged and still has no dependencies.
 

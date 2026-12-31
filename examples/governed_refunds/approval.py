@@ -81,6 +81,11 @@ class ApprovalService:
         self._denied: dict[tuple, tuple[dict, str]] = {}
         self._lock = threading.Lock()
 
+    def remember(self, token: dict, note: str) -> None:
+        """Restore a decision that was given before a restart."""
+        if token["decision"] != APPROVED:
+            self._denied[token["action_digest"], token["policy_version"], token["refunded_minor"]] = (token, note)
+
     def request(self, action: dict, facts: dict, version: str, claimed_reason: str) -> tuple[dict, str]:
         """Return (token, note). A denial is final for the same action in the same state."""
         refunded = facts["refunded_minor"]
@@ -98,8 +103,7 @@ class ApprovalService:
                 "expires_at": iso(datetime.now(timezone.utc) + timedelta(seconds=self._ttl)), "nonce": secrets.token_hex(16),
             }
             token = {**body, "mac": sign(self._key, DOMAIN, body)}
-            if decision != APPROVED:
-                self._denied[subject] = (token, note)
+            self.remember(token, note)
             return token, note
 
 

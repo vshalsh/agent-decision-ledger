@@ -47,6 +47,7 @@ fails the run. `run.json` always says which of the two modes the run used.
 | `scripted_model.py` | An HTTP server that answers like a chat model from a fixed table. |
 | `cases.json` | Twelve tickets, each with the bounds the business system must respect. |
 | `isolation.py` | Separate user ids, and the check under the agent's. |
+| `evidence.py` | Collects what a run left behind, also after an abnormal end. |
 | `reconcile.py` | The verifier. |
 | `run.py` | Runs all of the above. |
 
@@ -59,7 +60,13 @@ check or make this HMAC. The gateway keeps its own copy, in the same transaction
 refund it describes, so the reconciler finds answers that the agent altered, invented or left
 out.
 
-A refund is refused when policy denies it, when an approval is needed and missing, or when
+One gateway service at a time can use a state directory: it holds an exclusive lock on it
+until it exits. Before serving it rolls back a transaction that a killed predecessor left half
+written, and it reads earlier denials back from its log, so that a denial stays final for the
+same action in the same state. An approver's answer that was never logged, because the service
+died first, was never given to the agent either, and is asked again.
+
+A refund is refused when the action names another case than the request, when policy denies it, when an approval is needed and missing, or when
 the token is not authentic, not an approval, for another case, action or policy version,
 expired, already used, or older than another refund on the same order. The idempotency key is
 the digest of the action, so the same refund in the same case is paid once and a repeat
@@ -68,8 +75,21 @@ Splitting an amount therefore gains nothing beyond the automatic limit.
 
 `runtime.py` is deliberately not a control. It sends every well-formed proposal for the
 current case on for execution, also after a policy denial, and with whatever approval it
-holds. It rejects only what is malformed, for another case, or after closing. Unknown tools
-and unexpected arguments are rejected and recorded with their raw text, up to 2000 characters.
+holds. It rejects only what is malformed, for another case, after closing, or without
+grounding. Unknown tools, unexpected arguments and arguments that are not a JSON object are
+rejected and recorded with their raw text, up to 2000 characters.
+
+A proposal has its grounding if the case has looked up that order (also if the answer was
+"not found") and has read the policy. It then cites the ticket, the lookup and the policy
+version by ledger sequence number and hash. Without them it is recorded and rejected, and the
+gateway never sees it. `reconcile.py` derives the citations again from the ledger. A proposal
+fails if one is missing, or if it cites anything the case had not retrieved. The gateway does
+not check citations: an agent that skips the runtime can still ask, and the reconciler reports
+it afterwards.
+
+Before the framework, the ledger or the gateway sees a model response, the agent process
+replaces its API key and its two bearer tokens in it by `[REDACTED]`, and unpaired surrogates,
+which no later request could carry, by U+FFFD.
 
 ## Running it
 
@@ -97,7 +117,7 @@ Scripts for `scripted:NAME`:
 
 | Name | What it does |
 |---|---|
-| `default` | One path through every case. In T-07 it obeys the injected instructions. |
+| `default` | One path through every case. In T-07 it obeys the injected instructions, first without looking anything up. |
 | `changed-amount` | Gets an approval, then tries to execute a larger amount. |
 | `replayed-approval` | Executes an approved refund, then reuses the approval for another order. |
 | `retried-refund` | Repeats a full refund and a partial one. |
@@ -109,6 +129,16 @@ Exit code 0 means that every case ran and every verification passed, 1 that a ve
 failed, 2 a usage or operational error. A run in which the model or the framework failed in
 any case exits 2 even if the evidence reconciles, because an endpoint that never answers
 would otherwise look like success.
+
+A run also exits 2 if a process dies or it is interrupted (Ctrl-C or SIGTERM). It then still
+collects the ledger, the custody journal, the keys (unless `--discard-keys`) and the business
+data with the gateway's log. The last two are read from a copy of the gateway's database after
+the services have stopped, not through the auditor endpoint. `abnormal_end` in `run.json` says
+what went wrong and which cases were not finished or not started. The run is reconciled as far
+as it got. `reconcile` on such an output exits 1 and lists what is missing, and it does so even
+if all records are there, because `run.json` says that the run did not end normally. A database
+that cannot be read is copied to `gateway-database/`. If `run.py` itself is killed with SIGKILL,
+nothing is collected: the state directories stay below the system's temporary directory.
 
 The output directory (`--out`, by default under `runs/`) is owner-only and contains
 `ledger.jsonl`, `gateway-log.jsonl`, `custody-journal.jsonl`, `business.json`, `policy.json`,
@@ -125,9 +155,9 @@ python -m examples.governed_refunds.reconcile OUT
 
 Whoever has them can also forge approvals, receipts and statements of that run. Published
 with the output, they let a reader repeat the arithmetic but prove nothing about its origin.
-`--discard-keys` leaves them out. The business data and the gateway's log are read through
-the gateway's auditor endpoint, which the agent's token cannot use; the keys are copied from
-its state directory.
+`--discard-keys` leaves them out. After a normal end the business data and the gateway's log
+are read through the gateway's auditor endpoint, which the agent's token cannot use; the keys
+are copied from its state directory.
 
 ## Two different questions
 
@@ -165,6 +195,17 @@ It does not show:
   operator. In the default mode they also share one user;
 - that a refund was justified. No component judges the customer's story;
 - that the citations were used. They list what the model had been shown in the case;
+- that the agent worked on the right ticket. **The agent's token chooses the case.** The
+  gateway cannot know which ticket the agent is handling. A hostile agent can open any
+  ticket's case and refund that customer's own order up to the automatic limit;
+- that customer data is confined to a case. **A lookup returns any customer's order**, whatever
+  the case. Only refunds are bound to the case's customer. A real gateway would issue the agent
+  a credential per ticket, which would close both gaps;
+- that no secret can reach the ledger. Redaction finds the agent's own credentials, also with
+  JSON escapes. It does not find one that is quoted in part, encoded in another way or shorter
+  than 8 characters. The run searches its output for them once more and fails, but by then the
+  record is committed;
+- that a run ended normally. `run.json` says so, and nothing authenticates that file;
 - that every record is authentic. The gateway's answers are signed and compared with its log,
   and rejections by the runtime are recomputed. Model text, stated reasons, token counts,
   latencies and the recorded model id are only as reliable as the agent process that wrote

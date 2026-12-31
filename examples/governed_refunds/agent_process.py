@@ -17,12 +17,12 @@ from decision_ledger.custody import CustodyClient
 from decision_ledger.errors import LedgerError
 
 from .agent import SYSTEM_PROMPT, Endpoint, RefundAgent
-from .common import digest
+from .common import Redactor, digest
 from .gateway_client import GatewayClient, GatewayError
 from .runtime import AgentRuntime
 
 # Modules of the other side of the boundary. None may be loaded in this process.
-SERVICE_MODULES = ("approval", "business", "gateway", "gateway_service", "macs", "policy", "reconcile")
+SERVICE_MODULES = ("approval", "business", "evidence", "gateway", "gateway_service", "macs", "policy", "reconcile")
 
 
 def loaded_service_modules() -> list[str]:
@@ -43,13 +43,16 @@ def main() -> int:
         del os.environ[name]
     for name in ("LANGSMITH_TRACING", "LANGCHAIN_TRACING_V2", "LANGSMITH_TRACING_V2", "LANGCHAIN_TRACING"):
         os.environ[name] = "false"
+    redact = Redactor(os.environ.get(name, "").strip() for name in
+                      ("ADL_LLM_API_KEY", "ADL_GATEWAY_TOKEN", "ADL_CUSTODY_TOKEN"))
     try:
         tickets = json.loads(Path(args.tickets).read_text(encoding="utf-8"))
         runtime = AgentRuntime(
             "ledger.jsonl",
             gateway=GatewayClient(args.gateway_url, os.environ.pop("ADL_GATEWAY_TOKEN"), args.gateway_timeout),
-            custody=CustodyClient(args.custody_url, os.environ.pop("ADL_CUSTODY_TOKEN")), ledger_id=args.ledger_id)
-        agent = RefundAgent(runtime, Endpoint.from_environment(), max_model_calls=args.max_model_calls)
+            custody=CustodyClient(args.custody_url, os.environ.pop("ADL_CUSTODY_TOKEN")), ledger_id=args.ledger_id,
+            redact=redact)
+        agent = RefundAgent(runtime, Endpoint.from_environment(), redact=redact, max_model_calls=args.max_model_calls)
         results = []
         for ticket in tickets:
             result = agent.run_case(ticket)
@@ -63,7 +66,7 @@ def main() -> int:
             "cases": results, "uid": os.getuid(), "service_modules_loaded": loaded_service_modules(),
             "system_prompt_sha256": digest(SYSTEM_PROMPT)}), encoding="utf-8")
     except (OSError, ValueError, KeyError, RuntimeError, GatewayError, LedgerError) as exc:
-        print(f"ERROR agent process: {type(exc).__name__}: {exc}", file=sys.stderr)
+        print(f"ERROR agent process: {type(exc).__name__}: {redact.text(str(exc))}", file=sys.stderr)
         return 2
     return 0
 

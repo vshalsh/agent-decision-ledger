@@ -442,9 +442,9 @@ checks that output against the gateway and the business system.
 **What the AI produces.** Tool calls: order lookups, refund proposals with an amount and a
 reason, and a closing statement for each case.
 
-**The provenance it must carry.** Each proposal cites the ticket, order lookup and policy
-version that the model had been shown, by ledger sequence number and hash, and names those it
-did not retrieve. Proposal, verdict, approval, execution call and result share a `call_id`.
+**The provenance it must carry.** Each refund proposal cites the ticket, order lookup and policy
+version that the model had been shown, by ledger sequence number and hash. One that lacks any of
+them is recorded, names what is missing, and is not sent to the gateway. Proposal, verdict, approval, execution call and result share a `call_id`.
 Every gateway answer, refusals included, is recorded as a statement with the gateway's serial
 number and HMAC. An approval carries a token bound to the exact action; an executed refund
 carries a receipt. A citation shows what was available to the model, not that it was used.
@@ -458,7 +458,8 @@ the cases and the two HMAC keys.
 - *Threshold: 100%.* Every refund must map to exactly one recorded execution with an authentic
   receipt and, where policy asks for it, an earlier matching approval; and the reverse. Every
   statement in the gateway's log must be in the ledger once and unchanged, and every verdict
-  and refusal must recompute. Any mismatch fails the run. Each run also tampers with copies of
+  and refusal must recompute. Each proposal's citations must be exactly the records its case had
+  retrieved for it. Any mismatch fails the run, and so does an abnormal end. Each run also tampers with copies of
   its own output and fails if the verifier does not notice.
 
 **Evidence.** Each run writes its ledger, gateway log, custody journal, business data,

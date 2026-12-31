@@ -868,8 +868,6 @@ def test_identical_submissions_from_many_processes_pay_once(standalone, above_th
     assert serials == list(range(1, len(serials) + 1))
 
 
-@pytest.mark.xfail(strict=True, reason="defect D1: nothing locks the gateway's state directory, "
-                                       "a second gateway service starts on it")
 def test_second_gateway_on_one_state_directory_is_refused(standalone):
     _, _, start = standalone
     assert start()[1] is not None
@@ -931,8 +929,6 @@ os.kill(os.getpid(), signal.SIGKILL)
 """
 
 
-@pytest.mark.xfail(strict=True, reason="defect D3: after a kill in mid-transaction, export (opened read-only) "
-                                       "answers 500 until another request has rolled the journal back")
 def test_export_is_usable_right_after_a_restart(standalone):
     state, tokens, start = standalone
     subprocess.run([sys.executable, "-c", LEAVE_A_HOT_JOURNAL, str(state / "business.sqlite")], cwd=ROOT)
@@ -1051,8 +1047,6 @@ def test_agent_killed_mid_run(tmp_path, monkeypatch, point):
     assert code == 1, text
 
 
-@pytest.mark.xfail(strict=True, reason="defect D2: a killed agent or gateway leaves output that cannot be "
-                                       "reconciled; the keys (and after a gateway kill the business data) are lost")
 @pytest.mark.parametrize("victim", ["agent", "gateway"])
 def test_partial_output_of_a_killed_run_can_be_reconciled(tmp_path, monkeypatch, victim):
     result = run_with_kill(tmp_path, monkeypatch, victim, KILL_POINTS["after-first-refund"])

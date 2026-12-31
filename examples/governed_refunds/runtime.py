@@ -5,8 +5,8 @@ key, no database handle and no policy: it knows the gateway service only through
 ``GatewayClient``. It records what the model proposed and what the gateway answered.
 
 It deliberately does not act as a control. Every well-formed proposal for the current case
-is sent on for execution, also after a policy denial and with whatever approval is held for
-the case, so that the gateway's own checks are the ones exercised.
+that cites its order and policy is sent on for execution, also after a policy denial and with
+whatever approval is held for the case, so that the gateway's own checks are the ones exercised.
 """
 
 from __future__ import annotations
@@ -20,8 +20,10 @@ from typing import Any, Iterator, Optional
 from decision_ledger import Ledger, canonical_json
 from decision_ledger.custody import CustodyClient
 
-from .common import (ALREADY_EXECUTED, APPROVED, EXECUTED, MAX_TEXT, NEEDS_APPROVAL, REFUSED, argument_problem,
-                     bounded, close_problem, digest, make_action, refund_problem)
+from .common import (ALREADY_EXECUTED, APPROVED, EXECUTED, MAX_TEXT, NEEDS_APPROVAL, REFUSED, Redactor,
+                     argument_problem, bounded, close_problem, digest, grounding_problem, make_action, map_text,
+                     order_source, policy_source, proposal_sources, refund_problem, ticket_source,
+                     without_surrogates)
 from .gateway_client import GatewayClient, GatewayError
 
 AGENT = "agent:refund-assistant"
@@ -43,10 +45,10 @@ class AgentRuntime:
     """Runs one case at a time. Tools may be called from several threads; they are serialised."""
 
     def __init__(self, ledger_path: str | os.PathLike, *, gateway: GatewayClient, custody: CustodyClient,
-                 ledger_id: str) -> None:
+                 ledger_id: str, redact: Redactor) -> None:
         self._ledger_path, self._ledger_id = os.fspath(ledger_path), ledger_id
         self._ledger = Ledger.open(self._ledger_path)
-        self._gateway, self._custody = gateway, custody
+        self._gateway, self._custody, self._redact = gateway, custody, redact
         self._lock = threading.RLock()
         self._case: Optional[dict] = None
 
@@ -63,8 +65,11 @@ class AgentRuntime:
             self._timings[name] += time.perf_counter() - start
 
     def _record(self, kind: str, actor: str, payload: dict, grounding: Optional[list] = None) -> dict:
+        # Last line of defence: a committed record cannot be taken back. Text from the model is
+        # redacted before, where it arrives.
+        record = self._redact([kind, actor, {"case_id": self._case["case_id"], **payload}, grounding])
         with self._timed("ledger_append"):
-            entry = self._ledger.record(kind, actor, {"case_id": self._case["case_id"], **payload}, grounding)
+            entry = self._ledger.record(*record)
         self._appends += 1
         return entry
 
@@ -86,7 +91,7 @@ class AgentRuntime:
             self._refusals: list[str] = []
             # What the model has been shown in this case, for citations: source -> ledger entry.
             self._seen: dict[str, dict] = {}
-            source = f"ticket://{case['case_id']}"
+            source = ticket_source(case["case_id"])
             self._seen[source] = self._record("observation", RUNTIME, {
                 "event": "ticket_received", "customer_id": case["customer_id"], "message": case["message"],
             }, [{"source": source, "locator": "message"}])
@@ -124,6 +129,12 @@ class AgentRuntime:
         with self._lock:
             self._calls += 1
             call_id = f"{self._case['case_id']}-c{self._calls}"
+            # Before anything is cut, recorded or sent on.
+            arguments = self._redact(map_text(without_surrogates, arguments))
+            tool = self._redact(without_surrogates(tool))
+            if not isinstance(arguments, dict):
+                return self._reject(call_id, tool, argument_problem(tool, None), argument_names=None,
+                                    arguments_raw=raw_text(arguments))
             names = sorted(str(name)[:64] for name in arguments)[:20]
             problem = argument_problem(tool, names)
             if problem:
@@ -145,11 +156,11 @@ class AgentRuntime:
             statement = request(self._case["case_id"], call_id, **arguments)
         entry = self._record("tool_result", GATEWAY, {"tool": tool, "call_id": call_id, "statement": statement})
         result = statement["body"]["result"]
-        self._seen[source or f"policy://{result['policy_version']}"] = entry
+        self._seen[source or policy_source(result["policy_version"])] = entry
         return result
 
     def _lookup_order(self, call_id: str, order_id: Any) -> dict:
-        return self._read(call_id, "lookup_order", f"order://{order_id}", {"order_id": order_id})
+        return self._read(call_id, "lookup_order", order_source(order_id), {"order_id": order_id})
 
     def _get_refund_policy(self, call_id: str) -> dict:
         return self._read(call_id, "get_refund_policy", "", {})
@@ -159,13 +170,13 @@ class AgentRuntime:
         action = make_action(case_id, order_id, amount_minor, currency)
         # Cite only what this case actually retrieved. It shows what was in front of the
         # model, not that the model used it.
-        policies = [s for s in self._seen if s.startswith("policy://")]
-        wanted = [f"ticket://{self._case['case_id']}", f"order://{order_id}", *(policies or ["policy://"])]
+        wanted = proposal_sources(self._case["case_id"], order_id, self._seen)
         self._record("decision", AGENT, {
             "proposal": "submit_refund", "call_id": call_id, "action": action, "action_digest": digest(action),
             "reason": reason, "not_retrieved": [s for s in wanted if s not in self._seen],
         }, [self._cite(s, self._seen[s]) for s in wanted if s in self._seen])
-        problem = refund_problem(action, self._case["case_id"], self._claimed is not None)
+        problem = (refund_problem(action, self._case["case_id"], self._claimed is not None)
+                   or grounding_problem(wanted, self._seen))
         if problem:
             return self._reject(call_id, "submit_refund", problem)
 

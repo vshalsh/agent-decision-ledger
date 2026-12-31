@@ -20,6 +20,7 @@ import json
 import os
 import secrets
 import signal
+import sqlite3
 import sys
 import threading
 from pathlib import Path
@@ -123,6 +124,23 @@ class GatewayServer(custody.CustodyServer):
                  quiet: bool = False) -> None:
         state = Path(state_dir)
         custody._check_state_dir(state)
+        # Held until server_close, in practice for the life of the process. The lock is on the
+        # directory itself, so there is no lock file to delete.
+        self._state_lock: Optional[int] = os.open(state, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        self.gateway: Optional[Gateway] = None
+        try:
+            try:
+                custody.fcntl.flock(self._state_lock, custody.fcntl.LOCK_EX | custody.fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise custody.CustodyStateError(f"{state} is locked: another gateway service is using it") from None
+            self._open(state, approver)
+            self.quiet = quiet
+            super().__init__(("127.0.0.1", port), _Handler)
+        except BaseException:
+            self._release()
+            raise
+
+    def _open(self, state: Path, approver: str) -> None:
         keys = [custody._read_private(state / name, 32) for name in KEY_FILES]
         self.token_hashes = json.loads(custody._read_private(state / "tokens.json", 4096))
         if any(len(key) != 32 for key in keys) or set(self.token_hashes) != set(ROLES):
@@ -134,8 +152,18 @@ class GatewayServer(custody.CustodyServer):
                                gateway_key=keys[0], approval_key=keys[1],
                                approver=interactive_approver if approver == "interactive"
                                else scripted_approver(state / "approvals.json"))
-        self.quiet = quiet
-        super().__init__(("127.0.0.1", port), _Handler)
+
+    def server_close(self) -> None:
+        super().server_close()
+        self._release()
+
+    def _release(self) -> None:
+        """Wait for a refund being written, then let another service use the directory."""
+        if self.gateway is not None:
+            self.gateway.close()
+        if self._state_lock is not None:
+            os.close(self._state_lock)
+            self._state_lock = None
 
 
 def _serve(args: argparse.Namespace) -> int:
@@ -150,7 +178,6 @@ def _serve(args: argparse.Namespace) -> int:
         signal.sigwait(stop)
         server.shutdown()
         server.server_close()
-        server.gateway.close()  # waits for a refund being written
     finally:
         signal.pthread_sigmask(signal.SIG_SETMASK, previous)
     return 0
@@ -181,7 +208,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     args = parser.parse_args(argv)
     try:
         return args.func(args)
-    except (OSError, ValueError, LedgerError) as exc:
+    except (OSError, ValueError, LedgerError, sqlite3.Error) as exc:
         print(f"ERROR {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
 

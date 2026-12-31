@@ -77,6 +77,8 @@ class BusinessSystem:
     def __init__(self, path: str | os.PathLike) -> None:
         self._db = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
         self._db.row_factory = sqlite3.Row
+        with self.transaction():  # rolls back what a killed process left half written
+            pass
 
     def close(self) -> None:
         self._db.close()
@@ -117,7 +119,6 @@ class BusinessSystem:
         self._db.execute(
             f"INSERT INTO refunds ({', '.join(RECEIPT_FIELDS)}) VALUES ({', '.join('?' * len(RECEIPT_FIELDS))})",
             [row[name] for name in RECEIPT_FIELDS])
-
 
     def next_serial(self) -> int:
         return self._one("SELECT COALESCE(MAX(serial), 0) + 1 AS n FROM statements")["n"]
