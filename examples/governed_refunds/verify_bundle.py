@@ -165,7 +165,7 @@ def verify(data: bytes, *, sha256: Optional[str] = None, require_commit: bool = 
             wrong = provenance.problems(json.loads(provenance_file), data, {**files, MANIFEST: shipped})
         except (ValueError, KeyError, TypeError, RecursionError) as exc:
             wrong = [type(exc).__name__]
-        check(not wrong, "PROVENANCE.json fits the bundle" + (f"; it does not: {', '.join(wrong)}" if wrong else ""))
+        check(not wrong, "PROVENANCE.json fits the bundle and the input files of this checkout" + (f"; it does not: {', '.join(wrong)}" if wrong else ""))
     # Compared with the HEAD and the state of this checkout as git reports them.
     recorded = {json.loads(files[aggregate.PLAN])["git"]["commit"], *(e["commit"] for e in doc["environments"])}
     clean = all(e["working_tree_clean"] for e in doc["environments"])
@@ -181,6 +181,9 @@ def verify(data: bytes, *, sha256: Optional[str] = None, require_commit: bool = 
         overall = doc["overall"]
         print(f"NOTE the evaluation is INCOMPLETE ({doc['status']}): {overall['runs_made']} of {overall['runs_planned']} planned runs, "
               f"{overall['cases_not_finished']} cases not finished. {doc['stopped'] or ''}".rstrip())
+    if doc["overall"]["cases_truncated"] or doc["overall"]["cases_request_too_large"]:
+        print(f"NOTE of {doc['overall']['cases_run']} cases, {doc['overall']['cases_truncated']} ended with a truncated answer and "
+              f"{doc['overall']['cases_request_too_large']} with a request too large to send; recorded as not finished")
     if doc["notice"]:
         print(f"NOTE {doc['notice']}")
     return results

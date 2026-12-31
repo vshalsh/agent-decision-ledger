@@ -14,7 +14,8 @@ the limit is never exceeded. Tokens are known only after a run: ``--max-total-to
 the evaluation after the run that exceeds it.
 
 ``--max-cost-usd`` with the two prices, required for a live evaluation, is checked before every
-model call, also within a run (see Budget in common.py). ``--plan`` prints runs, limits and expected cost
+model call, also within a run (see Budget in common.py). When it stops a run, no further call is
+made anywhere. A single request that is too large to send ends only its case. ``--plan`` prints runs, limits and expected cost
 and needs neither a key nor installed packages.
 
 Exit code 0: all planned runs were made and every check holds. 1: a check failed. 2: usage or
@@ -40,8 +41,9 @@ from typing import Any, Iterator, Optional
 from . import aggregate, evidence, isolation, provenance, run, scripted_model
 from .bundle import BUNDLE, MANIFEST, create
 from .conditions import CONDITIONS
-from .common import MAX_OUTPUT_TOKENS, STOPPED, Budget, finished, iso
-from .plan import (CEILINGS, MAX_RETRIES, PRICING, TOKENS_PER_CALL, case_count, cells, endpoint_host, is_loopback,
+from .common import (FLOOR_INPUT_TOKENS, MAX_OUTPUT_TOKENS, REQUEST_TOO_LARGE, STOPPED, TRUNCATED, Budget, Redactor, failed,
+                     finished, iso)
+from .plan import (CEILINGS, MAX_RETRIES, PRICING, TOKENS_PER_CALL, case_count, cells, endpoint_host, not_live,
                    plan_problems)
 from .reconcile import load_abnormal_end, load_ledger
 
@@ -117,6 +119,9 @@ def _output_to(path: Path) -> Iterator[None]:
             for number, copy in zip((1, 2), saved):
                 os.dup2(copy, number)
                 os.close(copy)
+            # The agent process redacts what it prints. A traceback or an error of another part does not.
+            redact = Redactor([os.environ.get("ADL_LLM_API_KEY", "").strip(), *run.credentials])
+            path.write_text(redact.text(path.read_text(encoding="utf-8", errors="backslashreplace")), encoding="utf-8")
 
 
 def _one_run(args: argparse.Namespace, plan: dict, cell: dict, out: Path, budget: Optional[Budget]
@@ -145,18 +150,28 @@ def _one_run(args: argparse.Namespace, plan: dict, cell: dict, out: Path, budget
         if not (out / "run.json").is_file() or load_abnormal_end(out / "run.json"):
             reason = reason or f"{cell['run']} ended abnormally"
         else:
-            ends = [e["payload"]["ended_because"] for e in entries if e["payload"].get("event") == "case_closed"]
-            if ends and not any(finished(end) or end == STOPPED for end in ends):
+            ends = [end["ended_because"] for end in aggregate.ends(entries)]
+            if ends and all(failed(end) and end != STOPPED for end in ends):
                 reason = f"no case of {cell['run']} got a usable answer from the model"
     except aggregate.UNREADABLE as exc:
         used, reason = aggregate.usage([]), f"evidence of {cell['run']} cannot be read: {type(exc).__name__}"
     return code, used, reason
 
 
-def _cut_short(out: Path) -> bool:
-    """Whether the agent process stopped this run because of the cost budget."""
-    entries, _ = load_ledger(out / "ledger.jsonl")
-    return any(e["payload"].get("ended_because") == STOPPED for e in entries)
+def _entries(out: Path) -> list[dict]:
+    try:
+        return load_ledger(out / "ledger.jsonl")[0]
+    except aggregate.UNREADABLE:
+        return []  # reported by _one_run
+
+
+def _ends_text(entries: list[dict]) -> str:
+    """How the cases ended, in fixed words: nothing here comes from the model or an exception."""
+    found = [end["ended_because"] for end in aggregate.ends(entries)]
+    counts = {"finished": sum(map(finished, found)), "truncated": found.count(TRUNCATED),
+              "request too large": found.count(REQUEST_TOO_LARGE), "ended by the cost budget": found.count(STOPPED),
+              "failed": sum(failed(end) and end != STOPPED for end in found)}
+    return ", ".join(f"{n} {name}" for name, n in counts.items() if n or name == "finished")
 
 
 def execute(args: argparse.Namespace, plan: dict, out: Path) -> dict:
@@ -182,8 +197,8 @@ def execute(args: argparse.Namespace, plan: dict, out: Path) -> dict:
             if calls + worst > limits["max_total_model_calls"]:
                 stop(f"model call budget: {calls} calls made, {cell['run']} may need {worst}, "
                      f"limit {limits['max_total_model_calls']}", True)
-            elif budget and budget.stop_reason():
-                stop(budget.stop_reason(), True)
+            elif budget and budget.cost_reason():
+                stop(budget.cost_reason(), True)
             elif limits["start_no_run_after_minutes"] is not None and minutes >= limits["start_no_run_after_minutes"]:
                 stop(f"time: no run is started after {limits['start_no_run_after_minutes']} minutes")
             if log["stopped"]:
@@ -197,15 +212,16 @@ def execute(args: argparse.Namespace, plan: dict, out: Path) -> dict:
             save()  # so that a kill leaves a trace of the run it hit
             code, used, reason = _one_run(args, plan, cell, out / aggregate.RUNS / cell["run"], budget)
             entry.update(exit_code=code, usage=used, finished_at=iso())
+            entries = _entries(out / aggregate.RUNS / cell["run"])
             # Counts only: see _output_to.
             print(f"{cell['run']}: exit code {code}, {used['model_calls']} model calls, {used['http_attempts']} HTTP "
                   f"attempts, {used['input_tokens']} input and {used['output_tokens']} output tokens, "
-                  f"{used['responses_cut_at_the_output_limit']} truncated answers", flush=True)
+                  f"{used['responses_cut_at_the_output_limit']} truncated answers; cases: "
+                  f"{_ends_text(entries)}", flush=True)
             calls += used["model_calls"]
             tokens += used["input_tokens"] + used["output_tokens"]
             stop(reason)
-            if budget and _cut_short(out / aggregate.RUNS / cell["run"]):
-                stop(budget.stop_reason() or "cost budget", True)
+            stop(aggregate.stop_reason(entries, budget), True)
             if tokens > limits["max_total_tokens"]:
                 stop(f"token budget: {tokens} tokens used after {cell['run']}, limit {limits['max_total_tokens']}", True)
             save()
@@ -239,13 +255,31 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--budget-tier", choices=list(CEILINGS),
                         help="record that the limits are those of this tier in pricing.json, and check that they are")
     parser.add_argument("--max-prompt-tokens", type=_positive, default=PRICING["max_prompt_tokens"],
-                        help="stop before a prompt could pass this size, up to which the prices hold (default: %(default)s)")
+                        help="do not send a request with more bytes than this; the prices hold up to this many tokens "
+                        "(default: %(default)s)")
     parser.add_argument("--max-http-retries", type=int, choices=range(MAX_RETRIES + 1), default=MAX_RETRIES,
                         help="per model call (default: %(default)s)")
     parser.add_argument("--scripted-usage", type=run._usage, default=(0, 0), metavar="IN,OUT", help="as in run.py")
     parser.add_argument("--plan", action="store_true",
                         help="print the runs, the limits and the expected cost per model, and exit; no model call")
     return parser
+
+
+def rules(max_prompt_tokens: int, retries: int) -> str:
+    """What is compared with what, and what a stop ends."""
+    return f"""Before every model call, in this order:
+1. Size of the request. Compared: its messages and tool definitions in bytes (plus 1000) with {max_prompt_tokens}. The
+   prices hold up to {max_prompt_tokens} tokens. A token covers at least one byte, so a request that passes is within
+   them. This is strict on purpose: English text has about four bytes per token, so a request can be refused at
+   about {max_prompt_tokens // 4} tokens.
+   If too large: it is not sent and THE CASE ends as request_too_large. The run and the evaluation go on.
+2. Cost. Compared: estimate so far + reserve for this call with the cap. Reserve: {1 + retries} HTTP attempts, each with
+   {MAX_OUTPUT_TOKENS} output tokens and the largest of {FLOOR_INPUT_TOKENS} tokens, twice the largest prompt reported so far (at most
+   {max_prompt_tokens}), and the bytes of this request counted as tokens.
+   If above the cap: it is not sent and THE EVALUATION ends. No model call follows in any case or run.
+Before every run: calls so far + worst case of the run with the ceiling on model calls. If above, THE EVALUATION ends.
+An answer cut at the output limit ends THE CASE as truncated. Neither truncated nor request_too_large makes an
+evaluation incomplete. A model or framework error, an abnormal end and a budget stop do."""
 
 
 UNDERCOUNT = """
@@ -273,6 +307,12 @@ def print_expected_cost(args: argparse.Namespace) -> None:
         u = usage[name]
         print(f"  {name}: {u['model_calls']} calls, {u['input_tokens']} input and {u['output_tokens']} output tokens "
               f"[{u['status']}; {u['source']}]")
+    seconds = usage["standard"]["wall_seconds"] / usage["standard"]["model_calls"]
+    expected_calls = args.repetitions * sum(usage[name]["model_calls"] for name in args.conditions)
+    print(f"\nWall time: about {expected_calls * seconds / 60:.0f} minutes expected for {expected_calls} calls, about "
+          f"{worst * seconds / 60:.0f} minutes for the worst case of {worst} calls, both at {seconds:.1f} seconds per call as "
+          f"measured in one run ({usage['standard']['wall_seconds']} seconds for {usage['standard']['model_calls']} calls)."
+          + (f" No run starts after {args.stop_after_minutes} minutes." if args.stop_after_minutes else ""))
     print("\nPer model, USD. The usage was measured with claude-sonnet-5-6 only; for other models it is an assumption.")
     for model, price in PRICING["models"].items():
         costs = {name: (usage[name]["input_tokens"] * price["input"] + usage[name]["output_tokens"] * price["output"])
@@ -295,6 +335,7 @@ def print_expected_cost(args: argparse.Namespace) -> None:
         if allowed < worst:
             print(f"Tier {tier}: a run starts only if its worst case ({last} calls) still fits below {allowed}. So run "
                   f"{len(runs)} of {len(runs)} does not start if the first {first} used more than {allowed - last} calls.")
+    print("\nStop rules\n" + rules(args.max_prompt_tokens, args.max_http_retries))
     print(UNDERCOUNT)
 
 
@@ -334,7 +375,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         parser.error("; ".join(refused))
     limits, host = plan["limits"], plan["model"]["endpoint_host"]
     print(f"Endpoint host: {host}."
-          + (" NOT A LIVE MODEL RUN: the endpoint is on this machine." if mode == "live" and is_loopback(host) else ""))
+          + (f" NOT A LIVE MODEL RUN: the endpoint is {not_live(host)}." if mode == "live" and not_live(host) else ""))
     print(f"Plan: model {plan['model']['requested']} ({mode}), conditions {', '.join(plan['conditions'])}, "
           f"{plan['repetitions']} repetitions, {len(plan['cells'])} runs.\n"
           f"Worst case {limits['worst_case_model_calls']} model calls; limits: {limits['max_total_model_calls']} model "
@@ -345,6 +386,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(f"Prices: {args.price_input_per_mtok} USD in, {args.price_output_per_mtok} USD out per million tokens, for "
               f"prompts up to {args.max_prompt_tokens} tokens. Cap on the estimated cost: {args.max_cost_usd:.2f} USD.",
               flush=True)
+        print(rules(args.max_prompt_tokens, args.max_http_retries), flush=True)
     if limits["max_total_model_calls"] < limits["worst_case_model_calls"]:
         print("The limit on model calls is below the worst case: the evaluation may stop before its last run.")
 
@@ -378,6 +420,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     if doc["cost"]:
         print(f"Estimated cost: {doc['cost']['estimate_usd']:.4f} USD, cap {doc['cost']['cap_usd']:.2f} USD (not an "
               "invoice)")
+    if overall["cases_truncated"] or overall["cases_request_too_large"]:
+        print(f"NOTE of {overall['cases_run']} cases, {overall['cases_truncated']} ended with a truncated answer and "
+              f"{overall['cases_request_too_large']} with a request too large to send. They are recorded as not finished "
+              "and do not make the evaluation incomplete.")
     if log["stopped"]:
         print(f"ERROR stopped after {overall['runs_made']} of {overall['runs_planned']} runs: {log['stopped']}. "
               "What exists was kept, aggregated and bundled.", file=sys.stderr)

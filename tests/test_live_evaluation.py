@@ -1765,7 +1765,6 @@ def test_loopback_hosts(host):
     assert plan.is_loopback(host)
 
 
-@pytest.mark.xfail(strict=True, reason="DEFECT: other spellings of this machine are not seen as loopback")
 @pytest.mark.parametrize("host", ["127.1", "2130706433", "0x7f000001", "localhost."])
 def test_other_spellings_of_loopback(host):
     assert plan.is_loopback(host)

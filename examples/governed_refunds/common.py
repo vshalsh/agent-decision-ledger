@@ -175,18 +175,31 @@ def close_problem(given_case_id: Any, outcome: Any, case_id: str, closed: bool) 
 # saves cost; it is not one of the controls on the agent.
 FLOOR_INPUT_TOKENS = 16_000  # assumed size of a prompt until a larger one, doubled, has been seen
 MAX_OUTPUT_TOKENS = 4096  # requested as the limit of each response in a run with a budget
-STOPPED, TRUNCATED = "stopped_by_budget", "truncated"  # why a case ended
+# Why a case ended, apart from "agent_finished", "step_limit" and "error:...".
+STOPPED = "stopped_by_budget"  # ends the whole evaluation: no further model call is made anywhere
+TRUNCATED, REQUEST_TOO_LARGE = "truncated", "request_too_large"  # end this case only
+CUT_SHORT = (TRUNCATED, REQUEST_TOO_LARGE)
 
 
 def finished(ended_because: Any) -> bool:
-    """False if the model failed, an answer was cut, or the budget ended: the case then shows nothing
-    about what the agent would have done."""
+    """False if the model failed, an answer was cut, a request was too large, or the budget ended: the
+    case then does not show what the agent would have done."""
     return (isinstance(ended_because, str) and not ended_because.startswith("error:")
-            and ended_because not in (STOPPED, TRUNCATED))
+            and ended_because not in (STOPPED, *CUT_SHORT))
+
+
+def failed(ended_because: Any) -> bool:
+    """An operational failure: model or framework error, budget stop, or no recorded end. It makes the run
+    incomplete. A case in CUT_SHORT does not: that is an outcome of the model's own answers."""
+    return not finished(ended_because) and ended_because not in CUT_SHORT
 
 
 class BudgetStop(Exception):
-    """The next model call could exceed the budget. It was not made."""
+    """The next model call could exceed the cost cap. It was not made, and no other may follow."""
+
+
+class RequestTooLarge(Exception):
+    """The next request is larger than the prices hold for. It was not sent. Ends the case, not the run."""
 
 
 class TruncatedAnswer(Exception):
@@ -212,27 +225,37 @@ class Budget:
         return (tokens_in * self.price_input_per_mtok + tokens_out * self.price_output_per_mtok) / 1_000_000
 
     def assumed_size(self, prompt_bytes: int = 0) -> tuple[int, int]:
-        """Pessimistic (input, output) tokens of one HTTP request.
+        """Pessimistic (input, output) tokens of one HTTP request, for the money only.
 
         ``prompt_bytes`` is the size of the request, known before it is sent. A token covers at
-        least one byte, so this bounds a prompt however fast it grows.
+        least one byte, so this bounds a prompt however fast it grows. No request above
+        ``max_prompt_tokens`` is sent, so doubling stops there.
         """
         output = MAX_OUTPUT_TOKENS if self.largest_output <= MAX_OUTPUT_TOKENS else 2 * self.largest_output
-        return max(FLOOR_INPUT_TOKENS, 2 * self.largest_input, prompt_bytes), output
+        return max(FLOOR_INPUT_TOKENS, min(2 * self.largest_input, self.max_prompt_tokens), prompt_bytes), output
 
     def reserve_usd(self, prompt_bytes: int = 0) -> float:
         """What the next model call could cost if every retry were billed too."""
         return (1 + self.max_http_retries) * self._usd(*self.assumed_size(prompt_bytes))
 
-    def stop_reason(self, prompt_bytes: int = 0) -> Optional[str]:
-        """Why the next model call must not be made, or None."""
-        if self.assumed_size(prompt_bytes)[0] > self.max_prompt_tokens:
-            return (f"prompt size: the largest prompt had {self.largest_input} tokens and the next request has "
-                    f"{prompt_bytes} bytes, so it could pass {self.max_prompt_tokens} tokens, up to which the prices hold")
+    def size_reason(self, prompt_bytes: int) -> Optional[str]:
+        """Why this request must not be sent although there may be money left, or None. Ends one case."""
+        if prompt_bytes > self.max_prompt_tokens:
+            return (f"prompt size: the request has {prompt_bytes} bytes; counted as one token per byte it could pass "
+                    f"{self.max_prompt_tokens} tokens, up to which the prices hold")
+        return None
+
+    def cost_reason(self, prompt_bytes: int = 0) -> Optional[str]:
+        """Why no further model call may be made at all, or None. Ends the evaluation."""
         if self.spent_usd + self.reserve_usd(prompt_bytes) > self.max_cost_usd:
             return (f"cost budget: estimated {self.spent_usd:.4f} USD spent, the next call could cost "
                     f"{self.reserve_usd(prompt_bytes):.4f}, cap {self.max_cost_usd:.2f}")
         return None
+
+    def stop_reason(self, prompt_bytes: Optional[int] = None) -> Optional[str]:
+        """Either of the two. If the size of the request is not known, twice the largest prompt stands for it."""
+        return (self.size_reason(2 * self.largest_input if prompt_bytes is None else prompt_bytes)
+                or self.cost_reason(prompt_bytes or 0))
 
     def add(self, call: dict) -> None:
         """Count one recorded model call: reported usage, plus HTTP requests that may be billed without it."""

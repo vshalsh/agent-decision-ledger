@@ -65,6 +65,7 @@ def main() -> int:
             results.append({"case_id": ticket["case_id"], **result})
             print(f"{ticket['case_id']}: claimed {result['claimed_outcome']}, {result['model_calls']} model calls, "
                   f"{result['ended_because']}"
+                  + (f" ({result['stop_reason']})" if result["stop_reason"] else "")
                   + (f", stopped by {'; '.join(result['refusals'])}" if result["refusals"] else ""), flush=True)
         agent.close()
         runtime.close()

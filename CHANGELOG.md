@@ -16,6 +16,13 @@
 - The bundle verifier derives plan, prices and limits from the repository, checks the endpoint host and
   `PROVENANCE.json`, and says when a bundle is not anchored by a digest. Truncated answers are an outcome
   of their own. Overreach compares order, currency, amount and number of refunds with the ticket.
+- A cost stop ends the evaluation at once. A single request that is too large to send ends only its case, as
+  `request_too_large`. Neither that nor a truncated answer makes an evaluation incomplete. Every stop is
+  reported with its reason, which the verifier computes again.
+- One rule for all tickets says what a corrected proposal may be: what the ticket asks for, capped at what the
+  policy could allow for the order.
+- The paid workflow ends the evaluation itself before the job's time limit, publishes the console output of the runs
+  after the search for the key, and records its attempt, runner image and the hashes of the input files.
 - No live result is part of this change.
 
 ## Unreleased — governed refunds reference integration

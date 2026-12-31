@@ -8,8 +8,11 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import re
+import socket
+import unicodedata
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 from urllib.parse import urlsplit
 
 from .common import MAX_OUTPUT_TOKENS, Budget
@@ -37,13 +40,50 @@ def endpoint_host(base_url: str) -> str:
     return (urlsplit(base_url).hostname or "").lower()
 
 
-def is_loopback(host: str) -> bool:
+# Private, shared and link-local ranges. Listed, because ipaddress.is_private differs between Python versions.
+LOCAL_NETWORKS = [ipaddress.ip_network(n) for n in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16", "fc00::/7", "fe80::/10")]
+
+
+def _address(host: str) -> Any:
+    """The address a client connects to if ``host`` is a literal, or None if it is a name.
+
+    Resolvers also accept the old forms of inet_aton: 127.1, 2130706433, 0x7f000001, 0177.0.0.1.
+    """
     try:
         address = ipaddress.ip_address(host)
     except ValueError:
+        if not re.fullmatch(r"[0-9a-fx.]+", host):
+            return None
+        try:
+            address = ipaddress.IPv4Address(socket.inet_aton(host))
+        except (OSError, ValueError):
+            return None
+    return getattr(address, "ipv4_mapped", None) or address
+
+
+def _plain(host: str) -> str:
+    """As a client reads it: full-width characters folded, lower case, without the root's trailing dot."""
+    return unicodedata.normalize("NFKC", host).replace("\u3002", ".").lower().removesuffix(".")
+
+
+def is_loopback(host: str) -> bool:
+    host = _plain(host)
+    address = _address(host)
+    if address is None:
         return host == "localhost" or host.endswith(".localhost")
-    mapped = getattr(address, "ipv4_mapped", None) or address
-    return mapped.is_loopback or mapped.is_unspecified
+    return address.is_loopback or address.is_unspecified
+
+
+def not_live(host: str) -> Optional[str]:
+    """Where the endpoint is if it cannot be a provider's: on this machine or in a private network. No name
+    is looked up, so a name that leads there is not recognised; --require-live-endpoint covers that."""
+    if is_loopback(host):
+        return "on the same machine (loopback)"
+    address = _address(_plain(host))
+    if address is not None and any(address in network for network in LOCAL_NETWORKS):
+        return "at a private or link-local address"
+    return None
 
 
 def plan_problems(plan: dict) -> list[str]:

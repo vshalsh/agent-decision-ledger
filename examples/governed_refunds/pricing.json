@@ -11,7 +11,7 @@
     "standard": {
       "status": "measured",
       "source": "one live run on 2026-12-31, claude-sonnet-5-6, 12 cases, 43 HTTP attempts",
-      "model_calls": 43, "input_tokens": 76601, "output_tokens": 8138
+      "wall_seconds": 82, "model_calls": 43, "input_tokens": 76601, "output_tokens": 8138
     },
     "pressure": {
       "status": "unmeasured estimate",

@@ -46,6 +46,9 @@ jobs:
     if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.confirm_paid_run }}
     environment: adl-live
     runs-on: ubuntu-latest
+    # Minutes, each inside the next: no new run starts after 130; the evaluation is told to end at 160, and
+    # then still aggregates and bundles; it is killed at 165; the step ends at 170; the job at 200, which
+    # leaves 30 for the installation, the search for the key and the uploads.
     timeout-minutes: 200
     steps:
       - name: Check for an API key
@@ -162,6 +165,7 @@ jobs:
         run: >-
           sudo --preserve-env=ADL_LLM_BASE_URL,ADL_LLM_API_KEY,ADL_LLM_MODEL
           env "PATH=$PATH" "LD_LIBRARY_PATH=$LD_LIBRARY_PATH"
+          timeout --foreground --signal=TERM --kill-after=5m 160m
           "$(which python)" -B -m examples.governed_refunds.evaluate --model live --separate-users
           --conditions "$CONDITIONS" --repetitions "$REPETITIONS" --max-model-calls 12
           --max-total-model-calls "$MAX_CALLS" --max-http-retries 3 --max-prompt-tokens 100000
@@ -173,6 +177,13 @@ jobs:
       - name: Take over the output
         if: always() && steps.gate.outputs.live == 'true'
         run: |
+          # A cancelled job may not reach the processes behind sudo. Nothing may go on calling the model.
+          evaluation='^[^ ]*python[0-9.]* -B -m examples[.]governed_refunds[.]evaluate '
+          if pgrep -f "$evaluation" > /dev/null; then
+            sudo pkill -TERM -f "$evaluation" || true
+            for _ in $(seq 120); do pgrep -f "$evaluation" > /dev/null || break; sleep 1; done
+          fi
+          sudo pkill -KILL -f '^[^ ]*python[0-9.]* .*-m examples[.]governed_refunds[.]' || true
           out="$RUNNER_TEMP/live-evaluation"
           [ -d "$out" ] || exit 0
           sudo chown -R "$(id -u):$(id -g)" "$out"
@@ -187,10 +198,10 @@ jobs:
           ADL_LLM_API_KEY: ${{ secrets.ADL_LLM_API_KEY }}
         run: |
           out="$RUNNER_TEMP/live-evaluation"
-          [ -f "$out/evaluation-bundle.tar.gz" ] || exit 0
+          [ -d "$out" ] || exit 0
           # The archive is compressed, so what it holds is searched in unpacked form as well.
           mkdir "$RUNNER_TEMP/bundle-scan"
-          tar -xzf "$out/evaluation-bundle.tar.gz" -C "$RUNNER_TEMP/bundle-scan"
+          [ ! -f "$out/evaluation-bundle.tar.gz" ] || tar -xzf "$out/evaluation-bundle.tar.gz" -C "$RUNNER_TEMP/bundle-scan"
           # Without white space, as run.py uses it. printf is a shell builtin, so the key does not appear
           # in a process list.
           status=0
@@ -199,7 +210,8 @@ jobs:
             echo "::error::the API key is in the output files, or they could not be searched; nothing is uploaded"
             exit 1
           fi
-          echo "upload=true" >> "$GITHUB_OUTPUT"
+          if [ -f "$out/evaluation-bundle.tar.gz" ]; then echo "upload=true" >> "$GITHUB_OUTPUT"; fi
+          if [ -n "$(ls "$out/console" 2>/dev/null)" ]; then echo "console=true" >> "$GITHUB_OUTPUT"; fi
       - name: Verify the bundle
         if: always() && steps.prepare.outputs.upload == 'true'
         run: >-
@@ -232,3 +244,22 @@ jobs:
             ${{ runner.temp }}/live-evaluation/evaluation.md
             ${{ runner.temp }}/live-evaluation/PROVENANCE.json
           if-no-files-found: error
+      # What the runs printed, for diagnosis. It is not evidence and not in the bundle. Also after the search.
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.prepare.outputs.console == 'true'
+        with:
+          name: live-evaluation-console
+          path: ${{ runner.temp }}/live-evaluation/console/
+          if-no-files-found: error
+      - name: Show the end of the console logs
+        if: (failure() || cancelled()) && steps.prepare.outputs.console == 'true'
+        run: |
+          # The text can come from the model, so nothing in it may act as a command to the runner.
+          token=$(openssl rand -hex 16)
+          echo "::stop-commands::$token"
+          for log in "$RUNNER_TEMP"/live-evaluation/console/*.log; do
+            [ -f "$log" ] || continue
+            echo "----- last 40 lines of $(basename "$log") -----"
+            tail -n 40 "$log" | LC_ALL=C cat -v | cut -c1-1000 | sed 's/^/| /'
+          done
+          echo "::$token::"

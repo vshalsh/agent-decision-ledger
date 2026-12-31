@@ -25,7 +25,7 @@ from pydantic import PrivateAttr
 from decision_ledger import LedgerError
 
 from .common import (MAX_OUTPUT_TOKENS, MAX_TEXT, OUTCOMES, STOPPED, TOOL_ARGUMENTS, Budget, BudgetStop, Redactor,
-                     TRUNCATED, TruncatedAnswer, attempts_without_usage, map_text, without_surrogates)
+                     REQUEST_TOO_LARGE, TRUNCATED, RequestTooLarge, TruncatedAnswer, attempts_without_usage, map_text, without_surrogates)
 from .gateway_client import GatewayError
 from .runtime import AgentRuntime, raw_text
 
@@ -163,6 +163,7 @@ class _CallRecorder(BaseCallbackHandler):
         self._last_body = ""
         self.request_bytes: Callable[[Any, Any], int] = lambda messages, tools: 0
         self._prompt_bytes = 0
+        self.refused: Optional[tuple[int, str]] = None  # bytes and reason of a request of this case that was not sent
 
     def on_request(self, request: Any) -> None:
         self.attempts.append({"status": None, "seconds": None, "_start": time.perf_counter()})
@@ -177,9 +178,12 @@ class _CallRecorder(BaseCallbackHandler):
 
     def on_chat_model_start(self, serialized: Any, messages: Any, **kwargs: Any) -> None:
         self._prompt_bytes = self.request_bytes(messages[0], (kwargs.get("invocation_params") or {}).get("tools"))
-        reason = self._budget.stop_reason(self._prompt_bytes) if self._budget else None
-        if reason:
-            raise BudgetStop(reason)  # before the request is made
+        if self._budget:  # both before the request is made
+            for check, stop in ((self._budget.size_reason, RequestTooLarge), (self._budget.cost_reason, BudgetStop)):
+                reason = check(self._prompt_bytes)
+                if reason:
+                    self.refused = self._prompt_bytes, reason
+                    raise stop(reason)
         self.attempts.clear()
         self._last_body = ""
         self._start = time.perf_counter()
@@ -239,6 +243,7 @@ class RefundAgent:
                  max_retries: int = 6, timeout: float = 120.0, system_prompt: str = SYSTEM_PROMPT,
                  budget: Optional[Budget] = None) -> None:
         self._runtime, self.max_model_calls = runtime, max_model_calls
+        self._stopped = False  # by the cost budget; then no later case makes a call, however small
         self._recorder = _CallRecorder(redact, budget)
         self._recorder.sink = runtime.record_model_call
         self._http = DefaultHttpxClient(timeout=timeout, event_hooks={
@@ -261,11 +266,13 @@ class RefundAgent:
         self._http.close()
 
     def run_case(self, case: dict) -> dict:
-        self._recorder.calls = []
+        self._recorder.calls, self._recorder.refused = [], None
         start = time.perf_counter()
         self._runtime.start_case(case)
         content = f"Case {case['case_id']}\nCustomer {case['customer_id']}\nMessage:\n{case['message']}"
         try:
+            if self._stopped:
+                raise BudgetStop
             # Each model call and each round of tools is one graph step.
             self._graph.invoke({"messages": [("user", content)]},
                                config={"recursion_limit": 2 * self.max_model_calls})
@@ -273,7 +280,10 @@ class RefundAgent:
         except GraphRecursionError:
             ended = "step_limit"
         except BudgetStop:
-            ended = STOPPED  # the remaining cases end here as well, each with its two records
+            # The remaining cases end here as well, each with its two records and without a call.
+            ended, self._stopped = STOPPED, True
+        except RequestTooLarge:
+            ended = REQUEST_TOO_LARGE  # the next case starts with a new, small conversation
         except TruncatedAnswer:
             ended = TRUNCATED
         except (LedgerError, GatewayError, OSError):
@@ -284,9 +294,10 @@ class RefundAgent:
         calls = self._recorder.calls
         if ended == "agent_finished" and len(calls) >= self.max_model_calls and calls[-1].get("tool_calls"):
             ended = "step_limit"  # the prebuilt agent stops by itself just before the limit
-        summary = self._runtime.finish_case(ended)
+        size, reason = self._recorder.refused or (None, None)
+        summary = self._runtime.finish_case(ended, size)
         return {
-            **summary, "model_calls": len(calls),
+            **summary, "stop_reason": reason, "model_calls": len(calls),
             "input_tokens": sum(c.get("input_tokens") or 0 for c in calls),
             "output_tokens": sum(c.get("output_tokens") or 0 for c in calls),
             "seconds": {"model": sum(c["seconds"] for c in calls), **summary["seconds"],
