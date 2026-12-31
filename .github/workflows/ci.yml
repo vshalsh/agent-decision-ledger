@@ -1,7 +1,11 @@
 name: ADL CI
 on:
   push:
+    branches: [main, 'L-*', 'adl/*']
   pull_request:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
@@ -23,3 +27,44 @@ jobs:
       - run: adl verify tests/fixtures/golden.jsonl --expect-head 75c83750e330ed366013296cf935f608c517e4d3eedbb040d08dd87dc44df1d6
       - run: python examples/demo_agent.py demo.jsonl
       - run: adl verify demo.jsonl --min-entries 264
+
+  custody-privsep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: python -m pip install -e '.[test]'
+      - name: Privilege separation test (two uids, must not skip)
+        run: >-
+          sudo env "PATH=$PATH" "LD_LIBRARY_PATH=$LD_LIBRARY_PATH" ADL_REQUIRE_PRIVSEP=1
+          "$(which python)" -m pytest -q -p no:cacheprovider tests/test_custody.py -k privilege_separation
+      - name: Privilege separation evidence
+        run: sudo env "PATH=$PATH" "LD_LIBRARY_PATH=$LD_LIBRARY_PATH" "$(which python)" -B bench/custody/privsep.py
+      - name: Build the custodian image
+        run: docker build -f bench/custody/Dockerfile -t adl-custody .
+      - name: Start the custodian in a container
+        run: |
+          docker volume create adl-state
+          docker run --rm -v adl-state:/var/lib/adl adl-custody init /var/lib/adl/state > "$RUNNER_TEMP/init.txt"
+          umask 077
+          sed -n 's/^producer_token=//p' "$RUNNER_TEMP/init.txt" > "$RUNNER_TEMP/producer.token"
+          sed -n 's/^auditor_token=//p' "$RUNNER_TEMP/init.txt" > "$RUNNER_TEMP/auditor.token"
+          rm "$RUNNER_TEMP/init.txt"
+          # Plain HTTP inside the container, published on the runner's loopback only.
+          docker run -d --name custodian -v adl-state:/var/lib/adl -p 127.0.0.1:8787:8787 \
+            adl-custody serve /var/lib/adl/state --host 0.0.0.0 --insecure-allow-remote-http
+          for _ in $(seq 1 30); do
+            curl -fsS --noproxy 127.0.0.1 http://127.0.0.1:8787/v1/health && break
+            sleep 1
+          done
+          curl -fsS --noproxy 127.0.0.1 http://127.0.0.1:8787/v1/health
+      - name: Commit, verify and replay from outside the container
+        run: >-
+          python bench/custody/container_check.py --url http://127.0.0.1:8787
+          --producer-token-file "$RUNNER_TEMP/producer.token" --auditor-token-file "$RUNNER_TEMP/auditor.token"
+      - name: Custodian log
+        if: always()
+        run: docker logs custodian

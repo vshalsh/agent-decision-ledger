@@ -370,6 +370,53 @@ ledger identity outside the agent. ADL does not automatically publish checkpoint
 external storage and cannot detect omitted or false events at ingestion. An empty checkpoint
 does not attest any events. The JSONL event format and golden hash vectors are unchanged.
 
+### The checkpoint custodian: freshness
+
+An authenticated checkpoint shows that a prefix was once committed, not that it is the latest
+one. The checkpoint custodian is a separate process that owns the key, remembers the latest
+commitment for each ledger and accepts only records that extend it. Setup, threat model and
+limits are in [docs/CUSTODY.md](docs/CUSTODY.md).
+
+**What it vouches for.** Once it has accepted records 1..n of a ledger id, a ledger that no
+longer holds exactly those records as its prefix fails verification, later commits cannot
+replace them, and an older authentic checkpoint is reported as not fresh. It does not vouch
+that a record is true, that nothing was left out, or for records not yet committed. All of
+this assumes the agent cannot act as the custodian's OS user and that the verifier reaches
+the real custodian.
+
+**The verifier** is deterministic code in `decision_ledger/custody.py`:
+`Custodian.commit` and `check_continuity` decide what is accepted,
+`CustodyClient.verify_file` compares a local ledger with the latest commitment, and
+`Custodian.check_checkpoint` answers whether a checkpoint is authentic and fresh.
+
+- *Threshold: 100%.* Every commit attempt that does not extend the latest commitment
+  (rollback and regrowth, fork, gap, stale base, rewrite) must be refused with the journal
+  bytes and latest commitment unchanged.
+- *Threshold: the replay must be rejected.* A ledger cut to 150 entries and offered with the
+  checkpoint issued at 150, after 200 were committed, must not be accepted.
+
+**Evidence.** The tests are in `tests/test_custody.py`. The scripts and their raw output are
+in [bench/custody/](bench/custody/README.md): the 13 checkpoint scenarios in five modes, the
+refused commits, the two-user privilege separation run, the `kill -9` trials and the latency
+measurements.
+
+**What a user sees on failure** (exit code 1). From `adl custody verify`:
+
+```
+FAIL behind_commitment <path>: ledger has 150 entries but 264 were committed (rolled back or truncated)
+```
+
+The other reasons are `prefix_mismatch`, `chain_broken` and `unknown_ledger`. From
+`adl custody commit` on a diverged ledger:
+
+```
+FAIL <path> has 150 records but the custodian has committed 264: the local ledger has diverged from committed history; nothing was sent
+```
+
+A commit the custodian itself turns down prints `FAIL custodian refused the request (...)`
+with `409 stale_base` or `422 continuity`. A custodian whose journal does not verify does not
+start, and names the line.
+
 ### Security and performance notes
 
 - New ledgers, reports and checkpoints are created with owner-only permissions on POSIX.
