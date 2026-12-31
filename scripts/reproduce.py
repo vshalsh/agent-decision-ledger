@@ -290,7 +290,9 @@ def check_library(step: dict, reference: dict, document: dict) -> None:
         check(step, "the evidence script saw the same decision_ledger/",
               new["decision_ledger_tree"] in (present, "unknown"),
               {"regenerated": new["decision_ledger_tree"], "present": present})
-    step["reported"] = {f"{side} {k}": v for side, e in (("committed", old), ("regenerated", new))
+    # Without an answer from Git the scripts write "unknown" and count the files as modified.
+    step["reported"] = {f"{side} {k}": None if e["decision_ledger_tree"] == "unknown" else v
+                        for side, e in (("committed", old), ("regenerated", new))
                         for k, v in e.items() if k.endswith("_modified")}
 
 
@@ -642,7 +644,8 @@ def source(out: Optional[Path] = None) -> dict:
     """Which commit the files are from, and what differs from it. ``out`` is not a difference."""
     library = tree_hash(ROOT / "decision_ledger") if (ROOT / "decision_ledger").is_dir() else None
     if git_root() is not None:
-        ours = [f":(exclude,literal){out.relative_to(ROOT)}"] if out and out.is_relative_to(ROOT) and out != ROOT else []
+        inside = out is not None and out != ROOT and out.is_relative_to(ROOT)
+        ours = [f":(exclude,literal){out.relative_to(ROOT)}"] if inside else []
         status = git("status", "--porcelain", "--untracked-files=all", "--", ".", *ours)
         return {"commit": git("rev-parse", "HEAD"), "commit_from": "git",
                 "working_tree_clean": None if status is None else status == "",
