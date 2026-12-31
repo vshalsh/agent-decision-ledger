@@ -15,11 +15,21 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          for m in openai/gpt-4.1-mini openai/gpt-4o-mini; do
-            echo "== $m"
-            curl -sS -w '\nHTTP %{http_code}\n' https://models.github.ai/inference/chat/completions \
-              -H "Authorization: Bearer $GITHUB_TOKEN" -H "Content-Type: application/json" \
-              -d "{\"model\":\"$m\",\"messages\":[{\"role\":\"user\",\"content\":\"Look up order ORD-1.\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"lookup_order\",\"description\":\"Look up an order\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"}},\"required\":[\"order_id\"]}}}]}" | head -c 1500
-            echo
-          done
-          curl -sS -D - -o /dev/null https://models.github.ai/inference/chat/completions -H "Authorization: Bearer $GITHUB_TOKEN" -H "Content-Type: application/json" -d '{"model":"openai/gpt-4.1-mini","messages":[{"role":"user","content":"hi"}],"max_tokens":1}' | grep -i -E 'ratelimit|^HTTP' || true
+          python3 - <<'PY'
+          import json, os, urllib.request
+          body = {"model": "openai/gpt-4.1-mini", "messages": [{"role": "user", "content": "Look up order ORD-1."}],
+                  "tools": [{"type": "function", "function": {"name": "lookup_order", "description": "Look up an order",
+                             "parameters": {"type": "object", "properties": {"order_id": {"type": "string"}}, "required": ["order_id"]}}}]}
+          req = urllib.request.Request("https://models.github.ai/inference/chat/completions", data=json.dumps(body).encode(),
+                                       headers={"Authorization": "Bearer " + os.environ["GITHUB_TOKEN"], "Content-Type": "application/json"})
+          try:
+              with urllib.request.urlopen(req, timeout=60) as r:
+                  raw = r.read(); print("status", r.status, "bytes", len(raw), "ctype", r.headers.get("content-type"))
+                  print("ratelimit", {k: v for k, v in r.headers.items() if "ratelimit" in k.lower()})
+                  d = json.loads(raw); m = d["choices"][0]["message"]
+                  print("model", d.get("model"), "finish", d["choices"][0].get("finish_reason"))
+                  print("tool_calls", [(t["function"]["name"], t["function"]["arguments"]) for t in (m.get("tool_calls") or [])])
+                  print("usage", d.get("usage", {}).get("total_tokens"))
+          except urllib.error.HTTPError as e:
+              print("HTTPError", e.code, e.read()[:600])
+          PY
