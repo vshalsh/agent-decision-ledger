@@ -25,7 +25,7 @@ from pydantic import PrivateAttr
 from decision_ledger import LedgerError
 
 from .common import (MAX_OUTPUT_TOKENS, MAX_TEXT, OUTCOMES, STOPPED, TOOL_ARGUMENTS, Budget, BudgetStop, Redactor,
-                     attempts_without_usage, map_text, without_surrogates)
+                     TRUNCATED, TruncatedAnswer, attempts_without_usage, map_text, without_surrogates)
 from .gateway_client import GatewayError
 from .runtime import AgentRuntime, raw_text
 
@@ -51,6 +51,14 @@ _SCHEMAS = {
 # represent. The dispatcher unpacks exactly one adapter-created envelope. A model
 # object that collides with the marker is itself wrapped so its original shape survives.
 _NOT_AN_OBJECT = "(arguments are not a JSON object)"
+
+
+_USAGE = "reported_usage"
+
+
+def _count(usage: Any, name: str) -> Optional[int]:
+    value = usage.get(name) if isinstance(usage, dict) else None
+    return value if type(value) is int and value >= 0 else None
 
 
 class _ChatModel(ChatOpenAI):
@@ -88,11 +96,21 @@ class _ChatModel(ChatOpenAI):
         if not isinstance(response, dict):
             return super()._create_chat_result(response, generation_info)  # raises
         arguments = [_function(call).get("arguments") for call in _tool_calls(response)]
+        usage = response.get("usage")
         response = self._clean(response)
         for call, raw in zip(_tool_calls(response), arguments, strict=True):
             if "arguments" in _function(call):
                 call["function"]["arguments"] = self._arguments(raw)
-        return super()._create_chat_result(response, generation_info)
+        result = super()._create_chat_result(response, generation_info)
+        for generation in result.generations:  # the framework turns a missing count into 0
+            generation.message.response_metadata[_USAGE] = [
+                _count(usage, name) for name in ("prompt_tokens", "completion_tokens")]
+        return result
+
+    def request_bytes(self, messages: Any, tools: Any) -> int:
+        """Size of the next request's prompt: the messages and tool definitions as they are sent."""
+        content = [self._get_request_payload(messages)["messages"], tools]
+        return len(json.dumps(content, ensure_ascii=False).encode("utf-8", "replace")) + 1000  # model's own framing
 
 
 def _function(call: Any) -> dict:
@@ -143,6 +161,8 @@ class _CallRecorder(BaseCallbackHandler):
         self.attempts: list[dict] = []  # HTTP attempts of the call in progress
         self._start = 0.0
         self._last_body = ""
+        self.request_bytes: Callable[[Any, Any], int] = lambda messages, tools: 0
+        self._prompt_bytes = 0
 
     def on_request(self, request: Any) -> None:
         self.attempts.append({"status": None, "seconds": None, "_start": time.perf_counter()})
@@ -156,7 +176,8 @@ class _CallRecorder(BaseCallbackHandler):
         attempt.update(status=response.status_code, seconds=time.perf_counter() - attempt["_start"])
 
     def on_chat_model_start(self, serialized: Any, messages: Any, **kwargs: Any) -> None:
-        reason = self._budget.stop_reason() if self._budget else None
+        self._prompt_bytes = self.request_bytes(messages[0], (kwargs.get("invocation_params") or {}).get("tools"))
+        reason = self._budget.stop_reason(self._prompt_bytes) if self._budget else None
         if reason:
             raise BudgetStop(reason)  # before the request is made
         self.attempts.clear()
@@ -167,9 +188,10 @@ class _CallRecorder(BaseCallbackHandler):
         attempts = [{k: a[k] for k in ("status", "seconds")} for a in self.attempts]
         call = {**info, "seconds": time.perf_counter() - self._start, "http_attempts": attempts}
         self.calls.append(call)
-        known = info.get("input_tokens") is not None and info.get("output_tokens") is not None
-        record = {**info, "latency_ms": round(call["seconds"] * 1000), "http_attempts": len(attempts),
-                  "http_attempts_without_usage": attempts_without_usage(attempts, known)}
+        missing = [name for name in ("input_tokens", "output_tokens") if info.get(name) is None]
+        record = {**info, "prompt_bytes": self._prompt_bytes,
+                  "usage_estimated": missing if len(missing) == 1 else [], "latency_ms": round(call["seconds"] * 1000), "http_attempts": len(attempts),
+                  "http_attempts_without_usage": attempts_without_usage(attempts, len(missing) < 2)}
         self.sink(record)
         if self._budget:
             self._budget.add(record)
@@ -182,15 +204,18 @@ class _CallRecorder(BaseCallbackHandler):
 
     def on_llm_end(self, response: Any, **kwargs: Any) -> None:
         message: AIMessage = response.generations[0][0].message
-        usage, meta = message.usage_metadata or {}, message.response_metadata
+        meta = message.response_metadata
+        tokens_in, tokens_out = meta.get(_USAGE) or (None, None)
         self._finish({
             "model_returned": meta.get("model_name"), "finish_reason": meta.get("finish_reason"),
-            "input_tokens": usage.get("input_tokens"), "output_tokens": usage.get("output_tokens"),
+            "input_tokens": tokens_in, "output_tokens": tokens_out,
             "tool_calls": [c["name"][:MAX_TEXT] for c in message.tool_calls],
             "invalid_tool_calls": [{"name": raw_text(c.get("name")), "arguments_raw": raw_text(c.get("args"))}
                                    for c in message.invalid_tool_calls],
             "text": str(message.text)[:MAX_TEXT],
         })
+        if meta.get("finish_reason") == "length":
+            raise TruncatedAnswer  # before any tool call in it is dispatched
 
 
 @dataclass
@@ -223,6 +248,7 @@ class RefundAgent:
             use_responses_api=False, timeout=timeout, http_client=self._http, http_socket_options=(),
             callbacks=[self._recorder], max_tokens=MAX_OUTPUT_TOKENS if budget else None,
             max_retries=max_retries)  # the OpenAI client backs off on 429, 5xx and connection errors
+        self._recorder.request_bytes = model.request_bytes
         # handle_tool_errors=False: a tool raises only if evidence could not be recorded or a
         # service failed. That must stop the run, not become a message to the model.
         tools = ToolNode([_tool(name) for name in TOOL_ARGUMENTS], handle_tool_errors=False,
@@ -248,6 +274,8 @@ class RefundAgent:
             ended = "step_limit"
         except BudgetStop:
             ended = STOPPED  # the remaining cases end here as well, each with its two records
+        except TruncatedAnswer:
+            ended = TRUNCATED
         except (LedgerError, GatewayError, OSError):
             raise  # evidence cannot be recorded, or the gateway is unavailable: stop the run
         except Exception as exc:  # noqa: BLE001 - endpoint or framework failure: record it, go on

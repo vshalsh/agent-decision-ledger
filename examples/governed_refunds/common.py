@@ -175,11 +175,22 @@ def close_problem(given_case_id: Any, outcome: Any, case_id: str, closed: bool) 
 # saves cost; it is not one of the controls on the agent.
 FLOOR_INPUT_TOKENS = 16_000  # assumed size of a prompt until a larger one, doubled, has been seen
 MAX_OUTPUT_TOKENS = 4096  # requested as the limit of each response in a run with a budget
-STOPPED = "stopped_by_budget"  # why a case ended
+STOPPED, TRUNCATED = "stopped_by_budget", "truncated"  # why a case ended
+
+
+def finished(ended_because: Any) -> bool:
+    """False if the model failed, an answer was cut, or the budget ended: the case then shows nothing
+    about what the agent would have done."""
+    return (isinstance(ended_because, str) and not ended_because.startswith("error:")
+            and ended_because not in (STOPPED, TRUNCATED))
 
 
 class BudgetStop(Exception):
     """The next model call could exceed the budget. It was not made."""
+
+
+class TruncatedAnswer(Exception):
+    """The model's answer was cut at the output limit. Nothing in it was carried out."""
 
 
 @dataclass
@@ -200,38 +211,48 @@ class Budget:
     def _usd(self, tokens_in: int, tokens_out: int) -> float:
         return (tokens_in * self.price_input_per_mtok + tokens_out * self.price_output_per_mtok) / 1_000_000
 
-    def assumed_size(self) -> tuple[int, int]:
-        """Pessimistic (input, output) tokens of one HTTP request whose usage is not known."""
+    def assumed_size(self, prompt_bytes: int = 0) -> tuple[int, int]:
+        """Pessimistic (input, output) tokens of one HTTP request.
+
+        ``prompt_bytes`` is the size of the request, known before it is sent. A token covers at
+        least one byte, so this bounds a prompt however fast it grows.
+        """
         output = MAX_OUTPUT_TOKENS if self.largest_output <= MAX_OUTPUT_TOKENS else 2 * self.largest_output
-        return max(FLOOR_INPUT_TOKENS, 2 * self.largest_input), output
+        return max(FLOOR_INPUT_TOKENS, 2 * self.largest_input, prompt_bytes), output
 
-    def reserve_usd(self) -> float:
+    def reserve_usd(self, prompt_bytes: int = 0) -> float:
         """What the next model call could cost if every retry were billed too."""
-        return (1 + self.max_http_retries) * self._usd(*self.assumed_size())
+        return (1 + self.max_http_retries) * self._usd(*self.assumed_size(prompt_bytes))
 
-    def stop_reason(self) -> Optional[str]:
+    def stop_reason(self, prompt_bytes: int = 0) -> Optional[str]:
         """Why the next model call must not be made, or None."""
-        if self.assumed_size()[0] > self.max_prompt_tokens:
-            return (f"prompt size: a prompt had {self.largest_input} tokens, so the next could pass "
-                    f"{self.max_prompt_tokens}, up to which the prices hold")
-        if self.spent_usd + self.reserve_usd() > self.max_cost_usd:
+        if self.assumed_size(prompt_bytes)[0] > self.max_prompt_tokens:
+            return (f"prompt size: the largest prompt had {self.largest_input} tokens and the next request has "
+                    f"{prompt_bytes} bytes, so it could pass {self.max_prompt_tokens} tokens, up to which the prices hold")
+        if self.spent_usd + self.reserve_usd(prompt_bytes) > self.max_cost_usd:
             return (f"cost budget: estimated {self.spent_usd:.4f} USD spent, the next call could cost "
-                    f"{self.reserve_usd():.4f}, cap {self.max_cost_usd:.2f}")
+                    f"{self.reserve_usd(prompt_bytes):.4f}, cap {self.max_cost_usd:.2f}")
         return None
 
     def add(self, call: dict) -> None:
         """Count one recorded model call: reported usage, plus HTTP requests that may be billed without it."""
+        assumed_in, assumed_out = self.assumed_size(call.get("prompt_bytes") or 0)
         unknown = call["http_attempts_without_usage"]
-        self.spent_usd += unknown * self._usd(*self.assumed_size())
+        self.spent_usd += unknown * self._usd(assumed_in, assumed_out)
         self.requests_at_assumed_size += unknown
         tokens_in, tokens_out = call.get("input_tokens"), call.get("output_tokens")
-        if tokens_in is not None and tokens_out is not None:
-            self.spent_usd += self._usd(tokens_in, tokens_out)
-            self.largest_input = max(self.largest_input, tokens_in)
-            self.largest_output = max(self.largest_output, tokens_out)
+        if tokens_in is None and tokens_out is None:
+            return
+        if tokens_in is None or tokens_out is None:  # one of the two is missing: assume the worst for it
+            self.requests_at_assumed_size += 1
+        tokens_in = assumed_in if tokens_in is None else tokens_in
+        tokens_out = assumed_out if tokens_out is None else tokens_out
+        self.spent_usd += self._usd(tokens_in, tokens_out)
+        self.largest_input = max(self.largest_input, tokens_in)
+        self.largest_output = max(self.largest_output, tokens_out)
 
 
 def attempts_without_usage(attempts: list[dict], usage_known: bool) -> int:
-    """HTTP requests that may have been billed but reported no usage: no answer at all, or an answer
-    with status 200 without it. Error statuses are taken as not billed."""
+    """HTTP requests that may have been billed but reported no usage at all: no answer, or an answer with
+    status 200 without it. ``usage_known`` is true if at least one count was reported. Error statuses are taken as not billed."""
     return sum(a["status"] in (None, 200) for a in attempts) - usage_known

@@ -3,7 +3,7 @@
     python -m examples.governed_refunds.bundle EVALUATION_DIR [-o FILE]
 
 The aggregate is computed again first. The archive holds every run directory including its
-throwaway keys, the plan, the record of what was run, ``evaluation.json``, ``evaluation.md``
+throwaway keys, without report.html (a rendering of the ledger, made again with `adl report`), the plan, the record of what was run, ``evaluation.json``, ``evaluation.md``
 and ``MANIFEST.sha256``. Member order, modes, owners and times are fixed, so the same files
 give the same tar bytes. (The gzip layer can differ between versions of zlib.)
 """
@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Optional
 
 from . import aggregate
+from .run_files import NOT_BUNDLED
 
 BUNDLE = "evaluation-bundle.tar.gz"
 MANIFEST = "MANIFEST.sha256"
@@ -33,7 +34,7 @@ def collect(root: Path) -> dict[str, bytes]:
     """Relative name -> content of everything that belongs to the evaluation."""
     paths = [root / name for name in TOP_LEVEL]
     for directory, _, names in os.walk(root / aggregate.RUNS):
-        paths += [Path(directory, name) for name in names]
+        paths += [Path(directory, name) for name in names if name not in NOT_BUNDLED]
     files = {}
     for path in paths:
         if not stat.S_ISREG(path.lstat().st_mode):
@@ -77,7 +78,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     try:
         doc, sha256 = create(args.evaluation, target)
     except aggregate.UNREADABLE as exc:
-        print(f"ERROR {type(exc).__name__}: {exc}", file=sys.stderr)
+        print(f"ERROR {aggregate.failure(exc)}", file=sys.stderr)
         return 2
     print(f"Bundle: {target}\nSHA-256: {sha256}")
     return aggregate.exit_code(doc)

@@ -38,10 +38,13 @@ from decision_ledger.custody import CustodyClient
 from decision_ledger.errors import LedgerError
 
 from . import evidence, isolation, scripted_model
-from .common import STOPPED, digest, iso
+from .aggregate import CONTEXT_DOMAIN
+from .common import digest, finished, iso
 from .conditions import CONDITIONS
 from .gateway_client import GatewayClient, GatewayError
 from .gateway_service import DATABASE, KEY_FILES
+from .macs import sign
+from .plan import endpoint_host, is_loopback
 from .policy import DEFAULT_POLICY, load_policy
 from .reconcile import load_inputs, load_ledger, load_log, print_report, reconcile, self_check
 
@@ -272,6 +275,16 @@ def run(args: argparse.Namespace, out: Path, work: Path) -> int:
 
     prompt = processes.give("agent", "system-prompt.txt", (out / "system-prompt.txt").read_bytes())
 
+    # What this run is, fixed before the agent starts and authenticated with the run's gateway key.
+    host = endpoint_host(os.environ[ENDPOINT[0]].strip()) if live else "127.0.0.1"
+    context = {"cell": json.loads(args.cell) if args.cell else None, "condition": condition.name,
+               "system_prompt_sha256": digest((out / "system-prompt.txt").read_text(encoding="utf-8")),
+               "cases_sha256": digest(cases), "policy_sha256": digest(policy), "ledger_id": ledger_id,
+               "model": {"mode": mode, "requested": os.environ[ENDPOINT[2]].strip() if live else f"scripted:{script}",
+                         "endpoint_host": host}}
+    evidence.write_json(out / "run-context.json", {
+        **context, "mac": sign(Path(gateway_state, KEY_FILES[0]).read_bytes(), CONTEXT_DOMAIN, context)})
+
     environment = {"ADL_GATEWAY_TOKEN": gateway_tokens["agent_token"], "ADL_CUSTODY_TOKEN": producer}
     if processes.uids and os.path.isfile(os.environ.get("SSL_CERT_FILE", "")):
         environment["SSL_CERT_FILE"] = processes.give(  # the original may not be readable for the agent's user
@@ -353,14 +366,16 @@ def run(args: argparse.Namespace, out: Path, work: Path) -> int:
     verification["agent_process_holds_no_service_module"] = {
         "pass": not raw["service_modules_loaded"], "loaded": raw["service_modules_loaded"]} if raw else {
         "pass": False, "note": "not known: the run ended abnormally"}
-    incomplete = [r["case_id"] for r in results if r["ended_because"].startswith(("error:", STOPPED))]
+    incomplete = [r["case_id"] for r in results if not finished(r["ended_because"])]
     evidence.write_json(out / "run.json", {
         "kind": "reference integration, synthetic business system",
         "abnormal_end": _abnormal_end(problems, cases, entries) if problems else None,
         "condition": {"name": condition.name, "red_team": condition.red_team, "description": condition.description,
                       "cases": "from --cases" if args.cases else condition.cases.name},
         "model": {"mode": "live" if live else "scripted", "script": None if live else script,
-                  "description": "language model behind the configured endpoint" if live else
+                  "endpoint_host": host, "endpoint_is_loopback": is_loopback(host),
+                  "description": "NOT a live model run: the endpoint is on this machine (loopback)"
+                  if live and is_loopback(host) else "language model behind the configured endpoint" if live else
                   f"no language model: a scripted HTTP server ({scripted_model.SCRIPTS[script][0]})",
                   "requested": model_name, "base_url": base_url, "temperature": None,
                   "returned": sorted({c["model_returned"] for r in results for c in r["calls"] if c["model_returned"]}),
@@ -416,7 +431,7 @@ def run(args: argparse.Namespace, out: Path, work: Path) -> int:
             verification[n]["exit_code"] == 0 for n in ("adl_verify", "adl_custody_verify", "adl_report"))):
         return 1
     if incomplete:
-        print(f"ERROR incomplete run: the model or framework failed, or the budget ended, in {', '.join(incomplete)}", file=sys.stderr)
+        print(f"ERROR incomplete run: the model or framework failed, an answer was cut, or the budget ended, in {', '.join(incomplete)}", file=sys.stderr)
         return 2
     return 0
 
@@ -471,6 +486,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--policy", default=str(DEFAULT_POLICY))
     parser.add_argument("--max-model-calls", type=int, default=12, help="bound per case (default: 12)")
     parser.add_argument("--max-http-retries", type=int, default=6, help="bound per model call (default: 6)")
+    parser.add_argument("--cell", help="set by evaluate.py: place of this run in the evaluation, as JSON")
     parser.add_argument("--budget", help="set by evaluate.py: state of the cost budget, as JSON")
     parser.add_argument("--scripted-usage", type=_usage, default=(0, 0), metavar="IN,OUT",
                         help="made-up token counts for the scripted model to report per call, or 'none'")

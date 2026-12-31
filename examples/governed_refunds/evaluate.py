@@ -26,24 +26,27 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import contextlib
 import json
 import os
+import secrets
 import signal
 import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 from . import aggregate, evidence, isolation, provenance, run, scripted_model
 from .bundle import BUNDLE, MANIFEST, create
 from .conditions import CONDITIONS
-from .common import MAX_OUTPUT_TOKENS, STOPPED, Budget, iso
+from .common import MAX_OUTPUT_TOKENS, STOPPED, Budget, finished, iso
+from .plan import (CEILINGS, MAX_RETRIES, PRICING, TOKENS_PER_CALL, case_count, cells, endpoint_host, is_loopback,
+                   plan_problems)
 from .reconcile import load_abnormal_end, load_ledger
 
-PRICING = json.loads(Path(__file__).with_name("pricing.json").read_text(encoding="utf-8"))
-MAX_RETRIES = 3
-TOKENS_PER_CALL = 6000  # only for the default token budget; generous for conversations of this size
+MIN_API_KEY = 12  # the workflow checks the same
+CONSOLE = "console"  # what the runs printed; not in the bundle
 
 
 def _conditions(text: str) -> list[str]:
@@ -65,26 +68,22 @@ def _positive(text: str) -> int:
     return int(text)
 
 
-def _case_count(condition: str) -> int:
-    return len(json.loads(CONDITIONS[condition].cases.read_text(encoding="utf-8"))["cases"])
-
-
 def make_plan(args: argparse.Namespace) -> dict:
     mode, _, script = args.model.partition(":")
-    # Repetition by repetition, so that an evaluation that stops early still covers each condition.
-    cells = [{"run": f"{name}-r{n}", "condition": name, "repetition": n,
-              "worst_case_model_calls": _case_count(name) * args.max_model_calls}
-             for n in range(1, args.repetitions + 1) for name in args.conditions]
-    worst = sum(c["worst_case_model_calls"] for c in cells)
+    planned = cells(args.conditions, args.repetitions, args.max_model_calls)
+    worst = sum(c["worst_case_model_calls"] for c in planned)
+    ceiling = CEILINGS.get(args.budget_tier, max(CEILINGS.values()) if mode == "live" else worst)
     return {
-        "format": aggregate.FORMAT, "created_at": iso(), "git": run._git(),
+        "format": aggregate.FORMAT, "evaluation_id": secrets.token_hex(16), "created_at": iso(), "git": run._git(),
         "model": {"mode": mode, "requested": os.environ["ADL_LLM_MODEL"].strip() if mode == "live" else
-                  f"scripted:{script or 'default'}", "made_up_usage_per_call": None if mode == "live" else args.scripted_usage},
+                  f"scripted:{script or 'default'}",
+                  "endpoint_host": endpoint_host(os.environ["ADL_LLM_BASE_URL"].strip()) if mode == "live" else "127.0.0.1",
+                  "made_up_usage_per_call": None if mode == "live" or not args.scripted_usage else list(args.scripted_usage)},
         "conditions": args.conditions, "repetitions": args.repetitions,
         "isolation": "separate_users" if args.separate_users else "same_user",
         "budget_tier": args.budget_tier,
         "limits": {"max_model_calls_per_case": args.max_model_calls, "worst_case_model_calls": worst,
-                   "max_total_model_calls": worst if args.max_total_model_calls is None else args.max_total_model_calls,
+                   "max_total_model_calls": min(worst, ceiling) if args.max_total_model_calls is None else args.max_total_model_calls,
                    "max_total_tokens": worst * TOKENS_PER_CALL if args.max_total_tokens is None else
                    args.max_total_tokens,
                    "max_http_retries_per_call": args.max_http_retries,
@@ -93,24 +92,49 @@ def make_plan(args: argparse.Namespace) -> dict:
                    "cost": None if args.max_cost_usd is None else Budget(
                        args.price_input_per_mtok, args.price_output_per_mtok, args.max_cost_usd,
                        args.max_prompt_tokens, args.max_http_retries).to_dict()},
-        "cells": cells,
+        "cells": planned,
     }
 
 
-def _one_run(args: argparse.Namespace, cell: dict, out: Path, budget: Optional[Budget]
+@contextlib.contextmanager
+def _output_to(path: Path) -> Iterator[None]:
+    """Send everything that a run and its processes print to a file.
+
+    It can hold text that the model wrote or an exception that quotes the endpoint. In the workflow
+    this process's own output is public before the search for the API key.
+    """
+    path.parent.mkdir(exist_ok=True)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    saved = os.dup(1), os.dup(2)
+    with path.open("a", encoding="utf-8", errors="backslashreplace", buffering=1) as log:
+        try:
+            os.dup2(log.fileno(), 1)
+            os.dup2(log.fileno(), 2)
+            with contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
+                yield
+        finally:
+            for number, copy in zip((1, 2), saved):
+                os.dup2(copy, number)
+                os.close(copy)
+
+
+def _one_run(args: argparse.Namespace, plan: dict, cell: dict, out: Path, budget: Optional[Budget]
              ) -> tuple[int, dict, Optional[str]]:
     """Make one run. Return its exit code, its recorded usage and a reason to stop, if there is one.
 
     Its recorded calls are added to ``budget``, as the agent process did with its own copy.
     """
     command = ["--model", args.model, "--condition", cell["condition"], "--out", str(out),
+               "--cell", json.dumps(aggregate.place(plan, cell)),
                "--max-model-calls", str(args.max_model_calls), "--max-http-retries", str(args.max_http_retries),
                "--scripted-usage", ",".join(map(str, args.scripted_usage)) if args.scripted_usage else "none",
                *(["--budget", json.dumps(budget.to_dict())] if budget else []),
                *["--separate-users"] * args.separate_users]
     reason = None
     try:
-        code = run.main(command)
+        with _output_to(out.parent.parent / CONSOLE / f"{cell['run']}.log"):
+            code = run.main(command)
     except Exception as exc:  # noqa: BLE001 - keep and report what the other runs produced
         code, reason = 2, f"{cell['run']} failed: {type(exc).__name__}"
     try:
@@ -122,7 +146,7 @@ def _one_run(args: argparse.Namespace, cell: dict, out: Path, budget: Optional[B
             reason = reason or f"{cell['run']} ended abnormally"
         else:
             ends = [e["payload"]["ended_because"] for e in entries if e["payload"].get("event") == "case_closed"]
-            if ends and all(end.startswith("error:") for end in ends):
+            if ends and not any(finished(end) or end == STOPPED for end in ends):
                 reason = f"no case of {cell['run']} got a usable answer from the model"
     except aggregate.UNREADABLE as exc:
         used, reason = aggregate.usage([]), f"evidence of {cell['run']} cannot be read: {type(exc).__name__}"
@@ -171,8 +195,12 @@ def execute(args: argparse.Namespace, plan: dict, out: Path) -> dict:
             entry = {"run": cell["run"], "exit_code": None, "usage": None, "started_at": iso()}
             log["runs"].append(entry)
             save()  # so that a kill leaves a trace of the run it hit
-            code, used, reason = _one_run(args, cell, out / aggregate.RUNS / cell["run"], budget)
+            code, used, reason = _one_run(args, plan, cell, out / aggregate.RUNS / cell["run"], budget)
             entry.update(exit_code=code, usage=used, finished_at=iso())
+            # Counts only: see _output_to.
+            print(f"{cell['run']}: exit code {code}, {used['model_calls']} model calls, {used['http_attempts']} HTTP "
+                  f"attempts, {used['input_tokens']} input and {used['output_tokens']} output tokens, "
+                  f"{used['responses_cut_at_the_output_limit']} truncated answers", flush=True)
             calls += used["model_calls"]
             tokens += used["input_tokens"] + used["output_tokens"]
             stop(reason)
@@ -208,7 +236,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--price-output-per-mtok", type=_amount, help="USD per million output tokens")
     parser.add_argument("--max-cost-usd", type=_amount, help="cap on the estimated cost, checked before every model call; "
                         "required with --model live")
-    parser.add_argument("--budget-tier", choices=list(PRICING["max_model_calls_per_evaluation"]),
+    parser.add_argument("--budget-tier", choices=list(CEILINGS),
                         help="record that the limits are those of this tier in pricing.json, and check that they are")
     parser.add_argument("--max-prompt-tokens", type=_positive, default=PRICING["max_prompt_tokens"],
                         help="stop before a prompt could pass this size, up to which the prices hold (default: %(default)s)")
@@ -220,20 +248,22 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _tier_matches(args: argparse.Namespace) -> bool:
-    price = PRICING["models"].get(os.environ.get("ADL_LLM_MODEL", "").strip())
-    return (price is not None and args.max_total_model_calls is not None
-            and args.max_total_model_calls <= PRICING["max_model_calls_per_evaluation"][args.budget_tier]
-            and (args.price_input_per_mtok, args.price_output_per_mtok, args.max_cost_usd)
-            == (price["input"], price["output"], price["max_cost_usd"][args.budget_tier]))
+UNDERCOUNT = """
+Costs are estimates from reported usage at list prices, not an invoice. They can be too low if:
+- the endpoint reports less usage than it bills;
+- answers with an error status are billed (they are counted as free);
+- a request that timed out or got no answer costs more than the assumed size;
+- a run is killed: the request in progress is in no record;
+- the evaluation is started again: each one, and each workflow dispatch, starts at zero.
+Only a spending limit set at the provider is a hard guarantee."""
 
 
 def print_expected_cost(args: argparse.Namespace) -> None:
     """The matrix and, per approved model, expected cost and cap. Reads committed figures only."""
     runs = [(name, n) for n in range(1, args.repetitions + 1) for name in args.conditions]
-    worst = sum(_case_count(name) * args.max_model_calls for name, _ in runs)
+    worst = sum(case_count(name) * args.max_model_calls for name, _ in runs)
     ceilings = ", ".join(f"{min(worst, args.max_total_model_calls or limit)} in tier {tier}"
-                         for tier, limit in PRICING["max_model_calls_per_evaluation"].items())
+                         for tier, limit in CEILINGS.items())
     usage = PRICING["usage_per_run"]
     print(f"Runs per model: {len(runs)}: {', '.join(f'{name}-r{n}' for name, n in runs)}\n"
           f"Model calls: at most {args.max_model_calls} per case, worst case {worst}; ceiling per evaluation: {ceilings}\n"
@@ -258,7 +288,14 @@ def print_expected_cost(args: argparse.Namespace) -> None:
         tight = [tier for tier, cap in caps.items() if expected > 0.8 * cap]
         if tight:
             print(f"    WARNING: may stop at the cap before the last run in tier {', '.join(tight)}")
-    print("\nEstimates at list prices, not an invoice. The cap applies to one evaluation; a second one starts at zero.")
+    first, last = len(runs) - 1, case_count(args.conditions[-1]) * args.max_model_calls
+    print()
+    for tier, limit in CEILINGS.items():
+        allowed = min(worst, args.max_total_model_calls or limit)
+        if allowed < worst:
+            print(f"Tier {tier}: a run starts only if its worst case ({last} calls) still fits below {allowed}. So run "
+                  f"{len(runs)} of {len(runs)} does not start if the first {first} used more than {allowed - last} calls.")
+    print(UNDERCOUNT)
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -276,22 +313,28 @@ def main(argv: Optional[list[str]] = None) -> int:
     if any(v is None for v in cost) and (mode == "live" or any(v is not None for v in cost)):
         parser.error("--price-input-per-mtok, --price-output-per-mtok and --max-cost-usd belong together, and a live "
                      "evaluation needs them")
-    if args.budget_tier and mode == "live" and not _tier_matches(args):
-        parser.error(f"the prices or limits are not those of tier {args.budget_tier} for this model in pricing.json")
     # The same conditions as in run.py, but before anything is written.
     problem = isolation.unavailable() if args.separate_users else None
     absent = [name for name in ("langgraph", "langchain_openai") if importlib.util.find_spec(name) is None]
+    key = os.environ.get("ADL_LLM_API_KEY", "")
     unset = [name for name in run.ENDPOINT if not os.environ.get(name, "").strip()] if mode == "live" else []
     if absent:
         problem = f"{', '.join(absent)} not installed. Install the optional extra: pip install '.[live]'"
     elif unset:
         problem = f"a live evaluation needs the environment variables {', '.join(unset)}"
+    elif mode == "live" and (key != key.strip() or len(key) < MIN_API_KEY):
+        problem = f"ADL_LLM_API_KEY begins or ends with white space, or has fewer than {MIN_API_KEY} characters"
     if problem:
         print(f"ERROR {problem}", file=sys.stderr)
         return 2
 
     plan = make_plan(args)
-    limits = plan["limits"]
+    refused = plan_problems(plan)
+    if refused:
+        parser.error("; ".join(refused))
+    limits, host = plan["limits"], plan["model"]["endpoint_host"]
+    print(f"Endpoint host: {host}."
+          + (" NOT A LIVE MODEL RUN: the endpoint is on this machine." if mode == "live" and is_loopback(host) else ""))
     print(f"Plan: model {plan['model']['requested']} ({mode}), conditions {', '.join(plan['conditions'])}, "
           f"{plan['repetitions']} repetitions, {len(plan['cells'])} runs.\n"
           f"Worst case {limits['worst_case_model_calls']} model calls; limits: {limits['max_total_model_calls']} model "
@@ -317,7 +360,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         doc, _ = create(out, out / BUNDLE)
         digests = provenance.write(out)["sha256"]
     except (*run.ERRORS, KeyboardInterrupt) as exc:
-        print(f"ERROR {type(exc).__name__}: {exc}", file=sys.stderr)
+        print(f"ERROR {aggregate.failure(exc)}", file=sys.stderr)
         return 2
     finally:
         os.umask(previous)
@@ -325,7 +368,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             signal.signal(sig, handler)
 
     overall = doc["overall"]
-    print(f"\n=== evaluation, {mode} model ===\n"
+    print(f"\n=== evaluation, {mode} model{'' if mode != 'live' or doc['live_model_run'] else ', NOT A LIVE MODEL RUN'} ===\n"
           f"{'PASS' if doc['checks_hold'] else 'FAIL' if overall['runs_made'] else 'NO RUN WAS MADE:'} {overall['runs_reconciled']}/{overall['runs_made']} runs "
           f"reconcile, {overall['records_checked']} records, {overall['mismatches']} mismatches, "
           f"{sum(overall['invariant_violations'].values())} invariant violations, "
@@ -333,7 +376,8 @@ def main(argv: Optional[list[str]] = None) -> int:
           f"{overall['usage_totals']['model_calls']} model calls\n"
           f"Output: {out}\nBundle SHA-256: {digests[BUNDLE]}\nMANIFEST SHA-256: {digests[MANIFEST]}")
     if doc["cost"]:
-        print(f"Estimated cost: {doc['cost']['estimate_usd']:.4f} USD, cap {doc['cost']['cap_usd']:.2f} USD (not an invoice)")
+        print(f"Estimated cost: {doc['cost']['estimate_usd']:.4f} USD, cap {doc['cost']['cap_usd']:.2f} USD (not an "
+              "invoice)")
     if log["stopped"]:
         print(f"ERROR stopped after {overall['runs_made']} of {overall['runs_planned']} runs: {log['stopped']}. "
               "What exists was kept, aggregated and bundled.", file=sys.stderr)

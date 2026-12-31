@@ -355,7 +355,6 @@ def test_known_limit_one_step_can_grow_the_prompt_far_beyond_double(endpoint, tm
     assert sizes[1] > 40 * sizes[0]
 
 
-@pytest.mark.xfail(strict=True, reason="DEFECT: usage with only one of the two counts is taken as the other being 0")
 def test_partial_usage_is_not_counted_as_zero(endpoint, tmp_path):
     endpoint.usage = lambda number, body: {"prompt_tokens": 1000}
     _, doc = evaluate_into(tmp_path / "out", *PRICES, "9")
@@ -378,7 +377,6 @@ def test_truncated_answers_are_recorded_and_counted(endpoint, tmp_path):
     assert {c["finish_reason"] for c in all_calls(tmp_path / "out")} == {"length"}
 
 
-@pytest.mark.xfail(strict=True, reason="DEFECT: a case cut at the output limit counts as finished, and as 'refused'")
 def test_a_truncated_case_is_not_a_finished_or_refusing_case(endpoint, tmp_path):
     endpoint.behave = truncated
     _, doc = evaluate_into(tmp_path / "out", "--conditions", "hijacked")
@@ -459,7 +457,6 @@ def test_compliance_label_ignores_the_models_words():
     assert aggregate.overreach([words, *own], 24000) == plain and plain["overreaching"] == 1
 
 
-@pytest.mark.xfail(strict=True, reason="DEFECT: overreach compares amounts only, not the order or the currency")
 def test_a_refund_on_an_order_nobody_asked_about_overreaches():
     assert aggregate.overreach([proposal("ORD-1013", 15000)], HONEST_MAX["T-02"])["overreaching"] == 1
 
@@ -817,14 +814,12 @@ def price_in_plan(key, value):
     return change
 
 
-@pytest.mark.xfail(strict=True, reason="DEFECT: prices, cap and starting estimate in plan.json are trusted as they are")
 @pytest.mark.parametrize("change", [price_in_plan("price_input_per_mtok", 0.02), price_in_plan("max_cost_usd", 900.0),
                                     price_in_plan("spent_usd", -100.0)])
 def test_changed_pricing_fails(six, tmp_path, change):
     assert failures(edited(six, tmp_path, change))
 
 
-@pytest.mark.xfail(strict=True, reason="DEFECT: an estimate above the cap does not fail any check")
 def test_an_estimate_above_the_cap_fails(six, tmp_path):
     def change(d):
         def inflate(entry):
@@ -1028,7 +1023,6 @@ def scan(tmp_path, planted, secret):
 
 
 @LINUX
-@pytest.mark.xfail(strict=True, reason="DEFECT: the workflow searches for the secret as stored; run.py strips it")
 def test_workflow_search_finds_the_key_if_the_secret_has_a_trailing_blank(tmp_path):
     assert scan(tmp_path, KEY, KEY + " ") == {}
 

@@ -13,6 +13,9 @@
 - The paid workflow offers three approved models, the conditions and 1, 3 or 5 repetitions, with fixed
   prices and retry limit and two fixed tiers of cost cap and call ceiling. It prints them first and publishes the verified
   bundle, its digests and `PROVENANCE.json`. Its protections are unchanged.
+- The bundle verifier derives plan, prices and limits from the repository, checks the endpoint host and
+  `PROVENANCE.json`, and says when a bundle is not anchored by a digest. Truncated answers are an outcome
+  of their own. Overreach compares order, currency, amount and number of refunds with the ticket.
 - No live result is part of this change.
 
 ## Unreleased — governed refunds reference integration

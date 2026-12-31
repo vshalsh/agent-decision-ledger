@@ -1,17 +1,24 @@
 """Check an evaluation bundle, given only the archive and this repository.
 
-    python -m examples.governed_refunds.verify_bundle evaluation-bundle.tar.gz [--expect-sha256 HEX] [--require-commit]
+    python -m examples.governed_refunds.verify_bundle evaluation-bundle.tar.gz [--expect-sha256 HEX]
+        [--require-commit] [--require-live-endpoint HOST] [--provenance FILE]
 
-1. The archive holds exactly the files of its manifest, with these hashes, and nothing else.
-2. Every run: the ledger's chain verifies and ``reconcile`` finds no mismatch.
-3. ``evaluation.json`` and ``evaluation.md``, computed again from the runs, equal the shipped ones.
+1. The archive holds exactly the files of its manifest, with these hashes, and nothing else, and
+   below runs/ only files that a run writes.
+2. The plan follows from this repository: runs, prices, caps, ceilings and limits. The recorded
+   model calls keep them.
+3. Every run: the ledger's chain verifies, ``reconcile`` finds no mismatch, and the run is the one
+   planned at its place.
+4. ``evaluation.json`` and ``evaluation.md``, computed again from the runs, equal the shipped ones.
+5. A ``PROVENANCE.json`` beside the archive, if there is one, fits it.
 
 The checkout should be at the commit the evaluation was made with; other code can compute
 something else. Needs the standard library only. No language model is called.
 
 Exit code 0: everything agrees. 1: a difference, or a check of a run does not hold. 2: the
 file cannot be read. Someone who has the bundle also has its keys and can build another
-consistent bundle. Compare the SHA-256 with one published elsewhere to know which one this is.
+consistent bundle, for example a shorter one. Without ``--expect-sha256``, with a digest from a
+source you trust, authenticity is not established.
 """
 
 from __future__ import annotations
@@ -19,6 +26,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import io
+import json
 import subprocess
 import sys
 import tarfile
@@ -27,8 +35,9 @@ import zlib
 from pathlib import Path, PurePosixPath
 from typing import Any, Optional
 
-from . import aggregate
+from . import aggregate, provenance
 from .bundle import MANIFEST, PREFIX, TOP_LEVEL, manifest, tar_bytes
+from .run_files import member_problems
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 MAX_UNPACKED = 1 << 30
@@ -62,6 +71,9 @@ def unpack(data: bytes) -> dict[str, bytes]:
                 files[name] = archive.extractfile(member).read()
     except (tarfile.TarError, ValueError, OSError) as exc:
         raise BadBundle(f"the archive is damaged: {type(exc).__name__}") from exc
+    directories = {"/".join(name.split("/")[:n]) for name in files for n in range(1, name.count("/") + 1)}
+    if directories & set(files):
+        raise BadBundle(f"a member is both a file and a directory: {min(directories & set(files))!r}")
     if tar_bytes(files) != tar:
         raise BadBundle("the archive is not in the form bundle.py writes: order, times, owners, modes or padding differ")
     return files
@@ -78,7 +90,8 @@ def _commit() -> tuple[Optional[str], bool]:
     return git("rev-parse", "HEAD"), git("status", "--porcelain") == ""
 
 
-def verify(data: bytes, *, sha256: Optional[str] = None, require_commit: bool = False) -> list[tuple[bool, str]]:
+def verify(data: bytes, *, sha256: Optional[str] = None, require_commit: bool = False,
+           require_live_endpoint: Optional[str] = None, provenance_file: Optional[bytes] = None) -> list[tuple[bool, str]]:
     """Return (holds, text) per check. Stops at the first failure that makes later checks pointless."""
     results: list[tuple[bool, str]] = []
 
@@ -116,6 +129,21 @@ def verify(data: bytes, *, sha256: Optional[str] = None, require_commit: bool = 
         except aggregate.UNREADABLE as exc:
             check(False, f"the aggregate cannot be computed: {type(exc).__name__}: {str(exc).replace(temporary, '')}")
             return results
+    planned = [run["run"] for run in json.loads(files[aggregate.PLAN])["cells"]]
+    members = member_problems({n.removeprefix(aggregate.RUNS + "/"): c for n, c in files.items()
+                               if n.startswith(aggregate.RUNS + "/")}, planned)
+    check(not members, "run directories hold exactly the files that a run writes" if not members else "; ".join(members[:5]))
+    limits = json.loads(files[aggregate.PLAN])["limits"]
+    model = doc["model"]
+    if not [p for p in doc["problems"] if p.startswith("plan: ")]:
+        check(True, "the plan's runs, prices, caps and limits follow from pricing.json and conditions.py")
+    check(True, f"recorded: mode {model['mode']}, endpoint host {model['endpoint_host']}, model {model['requested']}, "
+                f"{doc['overall']['usage_totals']['model_calls']} model calls of at most {limits['max_total_model_calls']}"
+                + (f", estimated {doc['cost']['estimate_usd']:.4f} of at most {doc['cost']['cap_usd']:.2f} USD"
+                   if doc["cost"] else ""))
+    if require_live_endpoint is not None:
+        check(doc["live_model_run"] and model["endpoint_host"] == require_live_endpoint.lower() and doc["runs"],
+              f"live model run against {require_live_endpoint}")
     for run in doc["runs"]:
         if run["error"]:
             check(False, f"{run['run']}: cannot be checked: {run['error']}")
@@ -132,7 +160,14 @@ def verify(data: bytes, *, sha256: Optional[str] = None, require_commit: bool = 
     for name, expected in ((aggregate.RESULT_JSON, aggregate.to_json(doc)), (aggregate.RESULT_MD, aggregate.render(doc))):
         check(files[name] == expected.encode("utf-8"), f"{name} equals the one computed again from the runs")
 
-    recorded = {e["commit"] for e in doc["environments"]}
+    if provenance_file is not None:
+        try:
+            wrong = provenance.problems(json.loads(provenance_file), data, {**files, MANIFEST: shipped})
+        except (ValueError, KeyError, TypeError, RecursionError) as exc:
+            wrong = [type(exc).__name__]
+        check(not wrong, "PROVENANCE.json fits the bundle" + (f"; it does not: {', '.join(wrong)}" if wrong else ""))
+    # Compared with the HEAD and the state of this checkout as git reports them.
+    recorded = {json.loads(files[aggregate.PLAN])["git"]["commit"], *(e["commit"] for e in doc["environments"])}
     clean = all(e["working_tree_clean"] for e in doc["environments"])
     here, here_clean = _commit()
     same = recorded == {here} and here is not None and clean and here_clean
@@ -144,7 +179,7 @@ def verify(data: bytes, *, sha256: Optional[str] = None, require_commit: bool = 
         print(f"NOTE {text}. Differences can come from the code.")
     if not doc["complete"]:
         overall = doc["overall"]
-        print(f"NOTE the evaluation is INCOMPLETE: {overall['runs_made']} of {overall['runs_planned']} planned runs, "
+        print(f"NOTE the evaluation is INCOMPLETE ({doc['status']}): {overall['runs_made']} of {overall['runs_planned']} planned runs, "
               f"{overall['cases_not_finished']} cases not finished. {doc['stopped'] or ''}".rstrip())
     if doc["notice"]:
         print(f"NOTE {doc['notice']}")
@@ -157,15 +192,26 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--expect-sha256", help="fail unless the archive has this SHA-256")
     parser.add_argument("--require-commit", action="store_true",
                         help="fail unless this checkout and the evaluation are at the same commit, both unmodified")
+    parser.add_argument("--require-live-endpoint", metavar="HOST",
+                        help="fail unless the evaluation is recorded as a live one against this host")
+    parser.add_argument("--provenance", type=Path, help="PROVENANCE.json to check (default: the one beside the bundle)")
     args = parser.parse_args(argv)
+    beside = args.provenance or args.bundle.with_name(provenance.PROVENANCE)
     try:
         data = args.bundle.read_bytes()
+        statement = beside.read_bytes() if args.provenance or beside.exists() else None
     except OSError as exc:
         print(f"ERROR {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
-    results = verify(data, sha256=args.expect_sha256, require_commit=args.require_commit)
+    results = verify(data, sha256=args.expect_sha256, require_commit=args.require_commit,
+                     require_live_endpoint=args.require_live_endpoint, provenance_file=statement)
     for ok, text in results:
         print(f"{'PASS' if ok else 'FAIL'} {text}")
+    if statement is None:
+        print("NOTE no PROVENANCE.json beside the bundle: not checked")
+    if args.expect_sha256 is None:
+        print("NOTE not anchored: authenticity not established. The runs' keys are public, so a shortened or newly signed "
+              "evaluation can pass. Use --expect-sha256 with the digest from the log of the job.")
     passed = all(ok for ok, _ in results)
     try:
         print(f"MANIFEST SHA-256 {hashlib.sha256(unpack(data)[MANIFEST]).hexdigest()}")

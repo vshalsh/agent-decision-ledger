@@ -3,6 +3,10 @@
 # enable required reviewer/branch protections, and use a dedicated spend-limited key.
 # No branch-controlled marker can change the endpoint or trigger spending.
 name: Live agent run
+# One paid run at a time. A second dispatch waits; it does not cancel the first.
+concurrency:
+  group: live-agent-paid-run
+  cancel-in-progress: false
 on:
   workflow_dispatch:
     inputs:
@@ -51,6 +55,10 @@ jobs:
         run: |
           if [ -z "$ADL_LLM_API_KEY" ]; then
             echo "::error::ADL_LLM_API_KEY is missing; configure the protected adl-live environment"
+            echo "live=false" >> "$GITHUB_OUTPUT"
+            exit 1
+          elif [[ "$ADL_LLM_API_KEY" =~ [[:space:]] ]] || [ "${#ADL_LLM_API_KEY}" -lt 12 ]; then
+            echo "::error::ADL_LLM_API_KEY contains white space or is too short; store it again"
             echo "live=false" >> "$GITHUB_OUTPUT"
             exit 1
           else
@@ -183,9 +191,10 @@ jobs:
           # The archive is compressed, so what it holds is searched in unpacked form as well.
           mkdir "$RUNNER_TEMP/bundle-scan"
           tar -xzf "$out/evaluation-bundle.tar.gz" -C "$RUNNER_TEMP/bundle-scan"
-          # printf is a shell builtin, so the key does not appear in a process list.
+          # Without white space, as run.py uses it. printf is a shell builtin, so the key does not appear
+          # in a process list.
           status=0
-          grep -rqF -f <(printf '%s\n' "$ADL_LLM_API_KEY") "$out" "$RUNNER_TEMP/bundle-scan" || status=$?
+          grep -rqF -f <(printf '%s' "$ADL_LLM_API_KEY" | tr -d '[:space:]'; echo) "$out" "$RUNNER_TEMP/bundle-scan" || status=$?
           if [ "$status" != 1 ]; then
             echo "::error::the API key is in the output files, or they could not be searched; nothing is uploaded"
             exit 1
@@ -195,6 +204,7 @@ jobs:
         if: always() && steps.prepare.outputs.upload == 'true'
         run: >-
           python -B -m examples.governed_refunds.verify_bundle --require-commit
+          --require-live-endpoint api.anthropic.com
           "$RUNNER_TEMP/live-evaluation/evaluation-bundle.tar.gz"
       # For reviewers who cannot download artifacts. Runs only after the search for the API key.
       - name: Show the results
