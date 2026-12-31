@@ -695,6 +695,9 @@ def summary(report: dict) -> str:
                 counts.append(f"{len(step['machine_dependent'])} machine-dependent, not compared")
         if step.get("checks"):
             counts.append(f"{sum(c['passed'] for c in step['checks'])}/{len(step['checks'])} checks")
+        if "expected_outcomes" in step:
+            outcome = step["expected_outcomes"]
+            counts.append(f"{len(outcome['differences'])} of {outcome['tests']} expected test outcomes differ")
         if step.get("summary_line"):
             counts.append(step["summary_line"])
         if step["status"] == "skipped":

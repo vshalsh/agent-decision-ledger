@@ -34,7 +34,7 @@ open to them, for example a directory below `/srv` that you own; otherwise it st
 | `core` | integrity, five modes, refusals, kill -9, test suite without the governed-refunds tests | pytest |
 | `privileged` | core + custodian and agent as two users | Linux, root |
 | `governed` | core + seven scripted governed-refunds runs and their tests | the `live` extra, Python 3.11+ |
-| `all` | all of the above + the scripted run under three users + custody latency | Linux, root, the `live` extra |
+| `all` (about 20 min) | all of the above + the scripted run under three users + custody latency | Linux, root, the `live` extra |
 
 The output directory (`--out`, default `runs/reproduce-TIME`) gets `reproduction-report.json`,
 `summary.txt` and every regenerated file and log.
