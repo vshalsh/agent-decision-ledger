@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased — governed refunds reference integration
+
+- Added `examples/governed_refunds/`: a LangGraph agent and, in a separate process, a gateway service
+  that owns policy, approvals, execution and a synthetic business system. Every step is
+  recorded in a ledger committed to a custodian. A deterministic reconciler compares ledger,
+  gateway log and business data. `--separate-users` runs the three processes as three users.
+  Runs against an OpenAI-compatible endpoint or offline against a scripted model.
+- The example's refund proposals must cite the order lookup and the policy version; others are
+  rejected and recorded, and the reconciler recomputes the citations. A run that is killed or
+  interrupted keeps its evidence, reconciles it and exits non-zero. The gateway locks its state
+  directory, recovers its database at start, keeps denials across restarts, and refuses an
+  action for another case than the request. The agent's credentials are redacted from model
+  responses before anything is recorded.
+- Reference-integration corrections: omit unsupported sampling parameters; reject and
+  record model-supplied internal argument-marker collisions; compare receipts also
+  with authenticated gateway-log evidence when the ledger is incomplete; recover
+  available evidence on SIGHUP. Paid Actions runs are manual, main-only, explicitly
+  confirmed, tied to the approved provider/model and the protected deployment environment.
+- Added the optional extra `live` with pinned versions for this example (Python 3.11+). The
+  library is unchanged and still has no dependencies.
+
 ## Unreleased — checkpoint custodian
 
 - Added `adl custody` and `decision_ledger/custody.py`: a separate process that owns the

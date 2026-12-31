@@ -25,6 +25,14 @@ dependencies = []
 
 [project.optional-dependencies]
 test = ["pytest>=7"]
+# Only for examples/governed_refunds; these need Python 3.11+. The library itself has no dependencies.
+live = [
+    "langgraph==1.3.6",
+    "langgraph-prebuilt==1.2.0",
+    "langchain-core==1.9.8",
+    "langchain-openai==1.8.11",
+    "openai==3.77.0",
+]
 
 [project.scripts]
 adl = "decision_ledger.cli:main"

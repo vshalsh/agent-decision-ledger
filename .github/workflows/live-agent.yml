@@ -1,0 +1,100 @@
+# Paid run: reviewed main only, manual confirmation, and the adl-live environment.
+# Configure ADL_LLM_API_KEY as an environment secret (remove the repository-level copy),
+# enable required reviewer/branch protections, and use a dedicated spend-limited key.
+# No branch-controlled marker can change the endpoint or trigger spending.
+name: Live agent run
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_paid_run:
+        description: 'Run the 12-case paid model evaluation on the reviewed main branch'
+        required: true
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  live:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.confirm_paid_run }}
+    environment: adl-live
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check for an API key
+        id: gate
+        env:
+          ADL_LLM_API_KEY: ${{ secrets.ADL_LLM_API_KEY }}
+        run: |
+          if [ -z "$ADL_LLM_API_KEY" ]; then
+            echo "::error::ADL_LLM_API_KEY is missing; configure the protected adl-live environment"
+            echo "live=false" >> "$GITHUB_OUTPUT"
+            exit 1
+          else
+            echo "live=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.gate.outputs.live == 'true'
+        with:
+          persist-credentials: false
+      # This step has no secret. The approved provider and model are fixed in reviewed code.
+      - name: Endpoint settings
+        id: endpoint
+        if: steps.gate.outputs.live == 'true'
+        env:
+          VARIABLE_BASE_URL: ${{ vars.ADL_LLM_BASE_URL }}
+          VARIABLE_MODEL: ${{ vars.ADL_LLM_MODEL }}
+        run: |
+          set -eu
+          allowed_url=https://api.anthropic.com/v1
+          allowed_model=claude-sonnet-5-6
+          base_url=${VARIABLE_BASE_URL:-$allowed_url}
+          model=${VARIABLE_MODEL:-$allowed_model}
+          if [ "$base_url" != "$allowed_url" ] || [ "$model" != "$allowed_model" ]; then
+            echo "::error::endpoint or model is not approved for this workflow"
+            exit 1
+          fi
+          printf 'base_url=%s\nmodel=%s\n' "$base_url" "$model" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-python@v5
+        if: steps.gate.outputs.live == 'true'
+        with:
+          python-version: '3.12'
+      - name: Install
+        if: steps.gate.outputs.live == 'true'
+        run: python -m pip install -e '.[live]'
+      - name: Live run under three user ids
+        if: steps.gate.outputs.live == 'true'
+        env:
+          ADL_LLM_BASE_URL: ${{ steps.endpoint.outputs.base_url }}
+          ADL_LLM_MODEL: ${{ steps.endpoint.outputs.model }}
+          ADL_LLM_API_KEY: ${{ secrets.ADL_LLM_API_KEY }}
+        # sudo drops the environment; the three settings are named, so no value is on a command line.
+        run: >-
+          sudo --preserve-env=ADL_LLM_BASE_URL,ADL_LLM_API_KEY,ADL_LLM_MODEL
+          env "PATH=$PATH" "LD_LIBRARY_PATH=$LD_LIBRARY_PATH"
+          "$(which python)" -B -m examples.governed_refunds.run --model live --separate-users
+          --discard-keys --out "$RUNNER_TEMP/live-run"
+      - name: Prepare the output for upload (no keys, no API key)
+        id: prepare
+        if: always() && steps.gate.outputs.live == 'true'
+        env:
+          ADL_LLM_API_KEY: ${{ secrets.ADL_LLM_API_KEY }}
+        run: |
+          out="$RUNNER_TEMP/live-run"
+          [ -d "$out" ] || exit 0
+          sudo rm -rf "$out/keys"
+          sudo chown -R "$(id -u):$(id -g)" "$out"
+          # printf is a shell builtin, so the key does not appear in a process list.
+          status=0
+          grep -rqF -f <(printf '%s\n' "$ADL_LLM_API_KEY") "$out" || status=$?
+          if [ "$status" != 1 ]; then
+            echo "::error::the API key is in the output files, or they could not be searched; nothing is uploaded"
+            exit 1
+          fi
+          echo "upload=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.prepare.outputs.upload == 'true'
+        with:
+          name: governed-refunds-live-run
+          path: |
+            ${{ runner.temp }}/live-run
+            !${{ runner.temp }}/live-run/keys/**

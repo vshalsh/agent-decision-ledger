@@ -23,6 +23,7 @@ htmlcov/
 *.jsonl
 !tests/fixtures/*.jsonl
 report*.html
+/runs/
 
 # OS / editors
 .DS_Store

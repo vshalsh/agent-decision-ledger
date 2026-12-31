@@ -260,7 +260,8 @@ or breaks the JSON entirely.
 The tool contains no AI, but it is used to vouch for AI-produced output, so its claims are
 checked by three deterministic verifiers: two that need only the ledger file, and a third, the
 [checkpoint custodian](#the-checkpoint-custodian-freshness), that also checks it against
-history committed elsewhere. None involves sampling or judgment.
+history committed elsewhere. The [governed refunds example](#the-governed-refunds-example-action-log-reconciliation)
+adds a fourth for its own agent. None involves sampling or judgment.
 
 **1. Chain-recompute verifier.** `adl verify` (or `verify_file`) recomputes every hash
 from the raw ledger bytes.
@@ -428,6 +429,53 @@ FAIL <path> has 150 records but the custodian has committed 264: the local ledge
 A commit the custodian itself turns down prints `FAIL custodian refused the request (...)`
 with `409 stale_base` or `422 continuity`. A custodian whose journal does not verify does not
 start, and names the line.
+
+### The governed refunds example: action-log reconciliation
+
+[examples/governed_refunds/](examples/governed_refunds/README.md) is a reference integration
+in which a language model, through LangGraph, handles synthetic refund tickets. Policy,
+approvals, execution and the business system belong to a gateway service in another process;
+the agent has a URL and a token. Custodian, gateway and agent run on one machine, by default
+as one user, optionally as three. Here the tool does record AI output, so a fourth verifier
+checks that output against the gateway and the business system.
+
+**What the AI produces.** Tool calls: order lookups, refund proposals with an amount and a
+reason, and a closing statement for each case.
+
+**The provenance it must carry.** Each refund proposal cites the ticket, order lookup and policy
+version that the model had been shown, by ledger sequence number and hash. One that lacks any of
+them is recorded, names what is missing, and is not sent to the gateway. Proposal, verdict,
+approval, execution call and result share a `call_id`. Every gateway answer, refusals included,
+is recorded as a statement with the gateway's serial number and HMAC. An approval carries a token bound to the exact action; an executed refund
+carries a receipt. A citation shows what was available to the model, not that it was used.
+
+**The verifier** is `reconcile` in `examples/governed_refunds/reconcile.py`: deterministic
+Python, no model. It reads the ledger, the gateway's own log, the business data, the policy,
+the cases and the two HMAC keys.
+
+- *Sample: everything.* Every refund row, gateway statement, receipt, approval, verdict,
+  refusal, proposal, lookup, tool call, citation and case of the run.
+- *Threshold: 100%.* Every refund must map to exactly one recorded execution with an authentic
+  receipt and, where policy asks for it, an earlier matching approval; and the reverse. Every
+  statement in the gateway's log must be in the ledger once and unchanged, and every verdict
+  and refusal must recompute. Each proposal's citations must be exactly the records its case had
+  retrieved for it. Any mismatch fails the run, and so does an abnormal end. Each run also tampers with copies of
+  its own output and fails if the verifier does not notice.
+
+**Evidence.** Each run writes its ledger, gateway log, custody journal, business data,
+`reconcile.json` and `run.json` to its output directory. `run.json` states whether the model
+was live or scripted and how the processes were isolated. No live run is included in this
+repository yet. `tests/test_governed_refunds_smoke.py` runs the scripted model, including four
+adversarial scripts.
+
+**What a user sees on failure** (exit code 1): the failed checks, the records concerned and the
+reason, for example when an amount in the business data was changed afterwards:
+
+```
+FAIL refund_has_one_execution: 2/3
+  refund_has_one_execution RCPT-839ea281834ab817 (ledger seq 37): tool_call action differs from the refund row; receipt differs from the refund row; row digest does not match its own fields
+FAIL reconcile: 432 records checked, 5 mismatches, 3 refunds
+```
 
 ### Security and performance notes
 

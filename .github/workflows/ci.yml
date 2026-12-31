@@ -68,3 +68,40 @@ jobs:
       - name: Custodian log
         if: always()
         run: docker logs custodian
+
+  governed-refunds:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -e '.[test,live]'
+      - name: Governed refunds tests (scripted model, no language model)
+        run: python -m pytest -q -rsx tests/test_governed_refunds.py tests/test_governed_refunds_smoke.py tests/test_live_workflow.py
+      - name: Root-only tests (separate users, agent memory; must not skip)
+        run: >-
+          sudo env "PATH=$PATH" "LD_LIBRARY_PATH=$LD_LIBRARY_PATH" ADL_REQUIRE_PRIVSEP=1
+          "$(which python)" -B -m pytest -q -p no:cacheprovider tests/test_governed_refunds.py
+          -k "separate_users or memory_holds_no_key"
+      - name: Scripted run under three user ids
+        run: >-
+          sudo env "PATH=$PATH" "LD_LIBRARY_PATH=$LD_LIBRARY_PATH"
+          "$(which python)" -B -m examples.governed_refunds.run --model scripted --separate-users
+          --discard-keys --out "$RUNNER_TEMP/scripted-run"
+      - name: Make the output readable for the upload, without keys
+        if: always()
+        run: |
+          if [ -d "$RUNNER_TEMP/scripted-run" ]; then
+            sudo rm -rf "$RUNNER_TEMP/scripted-run/keys"
+            sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/scripted-run"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: governed-refunds-scripted-run
+          path: |
+            ${{ runner.temp }}/scripted-run
+            !${{ runner.temp }}/scripted-run/keys/**
+          if-no-files-found: warn
