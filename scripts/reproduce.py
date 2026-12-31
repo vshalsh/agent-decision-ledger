@@ -1,23 +1,27 @@
 #!/usr/bin/env python3
 """Rerun the evidence scripts and compare what they produce with the committed results.
 
-    python scripts/reproduce.py --tier core         # no root, no optional extra; needs pytest
-    python scripts/reproduce.py --tier governed     # core + scripted refunds (the `live` extra)
-    sudo ... python scripts/reproduce.py --tier privileged   # core + two-user run (Linux, root)
-    sudo ... python scripts/reproduce.py --tier all          # everything, and the latency run
+    python3 scripts/reproduce.py --tier core         # no root, no optional extra; needs pytest
+    python3 scripts/reproduce.py --tier governed     # core + scripted refunds (the `live` extra)
+    sudo ... python3 scripts/reproduce.py --tier privileged   # core + two-user run (Linux, root)
+    sudo ... python3 scripts/reproduce.py --tier all          # everything, and the latency run
+    sudo ... python3 scripts/reproduce.py --write-expected    # maintainers: bench/expected/
 
 Each step writes into a fresh output directory; committed files are only read. Every field of
 a regenerated result must equal the committed one, unless SPECS below names the field as
-machine-dependent. Those are listed in the report with both values and never compared.
+machine-dependent. Of those the value is not compared, but the field must be there, in the
+same structure. Every test must have the outcome that bench/expected/ records for it.
 
 Output: reproduction-report.json and, next to it, the raw regenerated files and logs.
 
-Exit code
-  0  every step of the tier ran and every compared field matched
-  1  a compared field differed, a check failed, or a step crashed
-  2  usage error
-  3  nothing differed, but at least one step of the tier was skipped
-Single tests that pytest skips are listed with their reason and do not change the code.
+Exit code (the first that applies)
+  1  NOT REPRODUCED: something differed or was missing, a check failed, or a step crashed
+  2  usage error, nothing was run
+  3  INCOMPLETE: nothing differed, but at least one step of the tier was skipped
+  4  REPRODUCED (REDUCED: ...): nothing differed in a run made smaller with --kill9-trials
+  5  REPRODUCED WITH LOCAL CHANGES, or AT AN UNKNOWN COMMIT: nothing differed, but the files
+     are not, or are not known to be, those of a commit
+  0  REPRODUCED at COMMIT: every step ran in full on a clean tree and nothing differed
 
 Standard library only. REPRODUCING.md maps the claims to the steps.
 """
@@ -26,14 +30,16 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import math
 import os
 import platform
 import re
+import stat
 import subprocess
 import sys
 import tempfile
 import time
-from hashlib import sha256
+from hashlib import sha1, sha256
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -41,6 +47,7 @@ ROOT = Path(__file__).resolve().parent.parent
 CUSTODY = "bench/custody/results"
 MATRIX = "bench/governed/results/scripted_matrix.json"
 INTEGRITY = "bench/results/integrity.jsonl"
+EXPECTED = "bench/expected"
 SEPARATE_RUN = "default-separate-users"
 ABSENT = "<absent>"
 SUMMARY_ROWS = 20  # differences printed per step; the report has all
@@ -50,19 +57,25 @@ ROOT_ONLY_CUSTODY_TEST = "test_privilege_separation_between_custodian_and_agent_
 
 # ---------------------------------------------------------------------------------------
 # Comparison specification: committed file -> (path pattern, why it is NOT compared).
-# Every path that no pattern matches is compared and must be equal, including paths that
-# exist on one side only. `*` is one key or list index, a final `**` is everything below.
+# Every path that no pattern matches is compared and must be equal. A pattern excludes the
+# VALUE only: the path must exist on both sides, inside the same objects and lists.
+# `*` is one key or list index (or a part of one), a final `**` is everything below.
 # ---------------------------------------------------------------------------------------
 ENVIRONMENT = ("environment.**", "machine, interpreter and commit of the run")
+CUSTODY_ENVIRONMENT = (
+    ("environment.decision_ledger_tree", "both compared with the library files present; see the checks"),
+    ("environment.*_modified", "reported; see the checks and `reported`"),
+    ENVIRONMENT,
+)
 TIMING = "timing"
 RACE = "depends on when SIGKILL lands relative to the commits in flight"
 
 SPECS: dict[str, tuple[tuple[str, str], ...]] = {
     INTEGRITY: (),
-    f"{CUSTODY}/five_modes.json": (ENVIRONMENT,),
-    f"{CUSTODY}/refusals.json": (ENVIRONMENT,),
+    f"{CUSTODY}/five_modes.json": CUSTODY_ENVIRONMENT,
+    f"{CUSTODY}/refusals.json": CUSTODY_ENVIRONMENT,
     f"{CUSTODY}/kill9.json": (
-        ENVIRONMENT,
+        *CUSTODY_ENVIRONMENT,
         ("trials_killed_while_producer_sending", RACE),
         ("restart_outcomes.started", RACE),
         ("restart_outcomes.refused_incomplete_final_line", RACE),
@@ -76,14 +89,14 @@ SPECS: dict[str, tuple[tuple[str, str], ...]] = {
         ("results.*.recovered_heads_match_ledger", "present only if the custodian restarted; see the checks"),
     ),
     f"{CUSTODY}/privsep.json": (
-        ENVIRONMENT,
+        *CUSTODY_ENVIRONMENT,
         ("custodian_and_agent_python", "interpreter of the run"),
         ("custodian_uid", "first unused uid on the machine; see the checks"),
         ("agent_uid", "first unused uid on the machine; see the checks"),
         ("agent_gid", "first unused uid on the machine; see the checks"),
     ),
     f"{CUSTODY}/latency.json": (
-        ENVIRONMENT,
+        *CUSTODY_ENVIRONMENT,
         ("results.*.full_verify_local.**", TIMING),
         ("results.*.client_verify_file.**", TIMING),
         ("results.*.deltas.*.client_commit_file.**", TIMING),
@@ -105,6 +118,11 @@ SPECS: dict[str, tuple[tuple[str, str], ...]] = {
 }
 
 
+# Fields that are written only for one of the possible results, so may exist on one side only.
+# The kill9 step checks that each is there exactly when it belongs there.
+OPTIONAL = {f"{CUSTODY}/kill9.json": ("results.*.exit_code", "results.*.recovered_heads_match_ledger")}
+
+
 def flatten(value: Any, path: tuple[str, ...] = ()) -> dict[tuple[str, ...], Any]:
     """Leaves by path. An empty object or list is a leaf, so that losing its content shows."""
     items = value.items() if isinstance(value, dict) else enumerate(value) if isinstance(value, list) else ()
@@ -114,6 +132,16 @@ def flatten(value: Any, path: tuple[str, ...] = ()) -> dict[tuple[str, ...], Any
     return leaves or {path: value}
 
 
+def containers(value: Any, path: tuple[str, ...] = ()) -> dict[tuple[str, ...], str]:
+    """Path -> kind of every object and list, because flatten() writes {"0": x} and [x] alike."""
+    if not isinstance(value, (dict, list)):
+        return {}
+    found = {path: "<object>" if isinstance(value, dict) else "<list>"}
+    for key, child in value.items() if isinstance(value, dict) else enumerate(value):
+        found.update(containers(child, (*path, str(key))))
+    return found
+
+
 def matches(pattern: str, path: tuple[str, ...]) -> bool:
     parts = pattern.split(".")
     if parts[-1] == "**":
@@ -121,7 +149,8 @@ def matches(pattern: str, path: tuple[str, ...]) -> bool:
         if len(path) <= len(parts):
             return False
         path = path[:len(parts)]
-    return len(parts) == len(path) and all(p in ("*", q) for p, q in zip(parts, path))
+    return len(parts) == len(path) and all(
+        q.endswith(p[1:]) if p.startswith("*") else p == q for p, q in zip(parts, path))
 
 
 def same(a: Any, b: Any) -> bool:
@@ -129,18 +158,27 @@ def same(a: Any, b: Any) -> bool:
     return type(a) is type(b) and a == b
 
 
-def compare(committed: Any, regenerated: Any, spec: tuple[tuple[str, str], ...]) -> dict:
+def compare(committed: Any, regenerated: Any, spec: tuple[tuple[str, str], ...],
+            optional: tuple[str, ...] = ()) -> dict:
     left, right = flatten(committed), flatten(regenerated)
     result: dict = {"deterministic_fields": 0, "mismatches": [], "machine_dependent": []}
     for path in [*left, *(p for p in right if p not in left)]:
         row = {"path": ".".join(path), "committed": left.get(path, ABSENT), "regenerated": right.get(path, ABSENT)}
         reason = next((why for pattern, why in spec if matches(pattern, path)), None)
-        if reason is not None:
+        there = path in left and path in right
+        if reason is not None and (there or any(matches(p, path) for p in optional)):
             result["machine_dependent"].append({**row, "reason": reason})
             continue
         result["deterministic_fields"] += 1
-        if path not in left or path not in right or not same(left[path], right[path]):
+        if not there or not same(left[path], right[path]):
             result["mismatches"].append(row)
+    kinds, other = containers(committed), containers(regenerated)
+    listed = {row["path"] for row in result["mismatches"]}
+    for path in kinds:
+        if other.get(path, kinds[path]) != kinds[path] and ".".join(path) not in listed:
+            result["deterministic_fields"] += 1
+            result["mismatches"].append(
+                {"path": ".".join(path), "committed": kinds[path], "regenerated": other[path]})
     return result
 
 
@@ -155,12 +193,24 @@ class Failed(Exception):
     """The step ran and did not produce a comparable result."""
 
 
+LIVE_MODULES = ("langgraph", "langchain_core", "langchain_openai", "openai")
+
+
+def missing(*names: str) -> list[str]:
+    return [n for n in names if importlib.util.find_spec(n) is None]
+
+
 class Context:
     def __init__(self, out: Path, kill9_trials: int) -> None:
         self.out, self.kill9_trials = out, kill9_trials
         self.root = hasattr(os, "geteuid") and os.geteuid() == 0
+        self.live = not missing(*LIVE_MODULES)
+        self.user: Optional[int] = None  # set by --write-expected: run as this uid instead
         self.env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", NO_COLOR="1", PYTHONPATH=os.pathsep.join(
             filter(None, [str(ROOT), os.environ.get("PYTHONPATH")])))
+        # These could deselect tests or drop every assert statement.
+        for name in ("PYTEST_ADDOPTS", "PYTHONOPTIMIZE"):
+            self.env.pop(name, None)
         self.matrix: Optional[tuple[int, dict]] = None
 
     def run(self, step: dict, name: str, *args: str, timeout: int, ok: tuple[int, ...] = (0,),
@@ -168,10 +218,11 @@ class Context:
         """Run Python with ``args``; keep stdout as NAME and stderr as NAME.stderr in the output directory."""
         step["command"] = " ".join(["python", *args])
         output = self.out / name
+        identity: dict = {} if self.user is None else {"user": self.user, "group": self.user, "extra_groups": []}
         with output.open("wb") as stdout, (self.out / f"{name}.stderr").open("wb") as stderr:
             try:
                 code = subprocess.run([sys.executable, *args], cwd=ROOT, env={**self.env, **env}, stdout=stdout,
-                                      stderr=stderr, stdin=subprocess.DEVNULL, timeout=timeout).returncode
+                                      stderr=stderr, stdin=subprocess.DEVNULL, timeout=timeout, **identity).returncode
             except subprocess.TimeoutExpired:
                 raise Failed(f"no result after {timeout} s") from None
         step["exit_code"] = code
@@ -182,11 +233,20 @@ class Context:
         return code, output.read_text(encoding="utf-8", errors="replace")
 
 
+def unique(pairs: list[tuple[str, Any]]) -> dict:
+    """An object with a repeated key has no single meaning; json.loads would keep the last."""
+    document = dict(pairs)
+    if len(document) != len(pairs):
+        keys = [k for k, _ in pairs]
+        raise ValueError(f"repeated key {next(k for k in keys if keys.count(k) > 1)!r}")
+    return document
+
+
 def load(text: str, name: str) -> Any:
     try:
-        return json.loads(text)
+        return json.loads(text, object_pairs_hook=unique)
     except ValueError as exc:
-        raise Failed(f"{name} is not JSON: {exc}") from None
+        raise Failed(f"{name} is not usable JSON: {exc}") from None
 
 
 def committed(step: dict, relative: str) -> str:
@@ -199,15 +259,66 @@ def check(step: dict, name: str, passed: bool, detail: Any = None) -> None:
     step.setdefault("checks", []).append({"check": name, "passed": bool(passed), "detail": detail})
 
 
+def tree_hash(directory: Path) -> str:
+    """The id Git gives this directory, computed from the files, so it also works without Git."""
+    rows = []
+    for path in directory.iterdir():
+        if path.name == "__pycache__" or path.suffix in (".pyc", ".pyo", ".pyd"):
+            continue  # ignored by .gitignore
+        name = path.name.encode()
+        if path.is_dir() and not path.is_symlink():
+            rows.append((name + b"/", b"40000 " + name, tree_hash(path)))
+            continue
+        data = os.readlink(path).encode() if path.is_symlink() else path.read_bytes()
+        mode = (b"120000 " if path.is_symlink() else
+                b"100755 " if path.stat().st_mode & stat.S_IXUSR else b"100644 ")
+        rows.append((name, mode + name, sha1(b"blob %d\0" % len(data) + data).hexdigest()))
+    body = b"".join(entry + b"\0" + bytes.fromhex(digest) for _, entry, digest in sorted(rows))
+    return sha1(b"tree %d\0" % len(body) + body).hexdigest()
+
+
+def check_library(step: dict, reference: dict, document: dict) -> None:
+    """The committed result must come from the library that is here, and so must the new one."""
+    present = tree_hash(ROOT / "decision_ledger")
+    old, new = reference["environment"], document["environment"]
+    check(step, "the committed result was measured on the decision_ledger/ that is present",
+          old["decision_ledger_tree"] == present and old["decision_ledger_modified"] is False,
+          {"committed": old["decision_ledger_tree"], "modified": old["decision_ledger_modified"], "present": present})
+    # The scripts ask Git and write "unknown" without it. An export inside another repository
+    # may get an answer from there, so what they say counts only if this checkout is one.
+    if git_root() is not None:
+        check(step, "the evidence script saw the same decision_ledger/",
+              new["decision_ledger_tree"] in (present, "unknown"),
+              {"regenerated": new["decision_ledger_tree"], "present": present})
+    step["reported"] = {f"{side} {k}": v for side, e in (("committed", old), ("regenerated", new))
+                        for k, v in e.items() if k.endswith("_modified")}
+
+
+def check_timings(step: dict) -> None:
+    """Timings are not compared, but each must at least be a measurement."""
+    rows = [r for r in step["machine_dependent"] if r["reason"] == TIMING]
+    bad = [r["path"] for r in rows if type(r["regenerated"]) not in (int, float)
+           or not math.isfinite(r["regenerated"]) or r["regenerated"] < 0]
+    check(step, "every timing is a number, not negative", bool(rows) and not bad, bad or len(rows))
+
+
 def need_root() -> None:
     if platform.system() != "Linux" or os.geteuid() != 0:
         raise Skip("needs Linux and root: it starts processes under other user ids")
 
 
+def others_can_run_python() -> bool:
+    """The three-user runs start this interpreter, with its packages, under other user ids."""
+    try:
+        return subprocess.run([sys.executable, "-c", "import langgraph"], user=65534, group=65534, extra_groups=[],
+                              cwd="/", capture_output=True, timeout=120).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def need_module(*names: str, hint: str) -> None:
-    missing = [n for n in names if importlib.util.find_spec(n) is None]
-    if missing:
-        raise Skip(f"{', '.join(missing)} not installed ({hint})")
+    if missing(*names):
+        raise Skip(f"{', '.join(missing(*names))} not installed ({hint})")
 
 
 # ---------------------------------------------------------------------------------------
@@ -216,7 +327,7 @@ def need_module(*names: str, hint: str) -> None:
 def integrity(ctx: Context, step: dict) -> None:
     _, text = ctx.run(step, "integrity.jsonl", "bench/reproduce_integrity.py", ".", timeout=600)
     rows = [load(line, "integrity.jsonl") for line in text.splitlines()]
-    reference = [json.loads(line) for line in committed(step, INTEGRITY).splitlines()]
+    reference = [load(line, INTEGRITY) for line in committed(step, INTEGRITY).splitlines()]
     step.update(compare(reference, rows, SPECS[INTEGRITY]))
     if not rows:
         raise Failed("no output")
@@ -240,7 +351,11 @@ def custody_json(script: str, timeout: int) -> Callable[[Context, dict], dict]:
         _, text = ctx.run(step, f"{script}.json", f"bench/custody/{script}.py", timeout=timeout)
         relative = f"{CUSTODY}/{script}.json"
         document = load(text, f"{script}.json")
-        step.update(compare(json.loads(committed(step, relative)), document, SPECS[relative]))
+        reference = load(committed(step, relative), relative)
+        step.update(compare(reference, document, SPECS[relative]))
+        check_library(step, reference, document)
+        if any(why == TIMING for _, why in SPECS[relative]):
+            check_timings(step)
         return document
     return run
 
@@ -257,53 +372,141 @@ def kill9(ctx: Context, step: dict) -> None:
     _, text = ctx.run(step, "kill9.json", "bench/custody/kill9.py", "--trials", str(trials), timeout=1800)
     document = load(text, "kill9.json")
     relative = f"{CUSTODY}/kill9.json"
-    reference = json.loads(committed(step, relative))
+    reference = load(committed(step, relative), relative)
     spec = SPECS[relative]
     if trials != KILL9_TRIALS:
         # The seed fixes each trial's kill point in order, so the first N trials correspond.
         reference["results"] = reference["results"][:trials]
         spec += (("trials", f"reduced with --kill9-trials; first {trials} of {KILL9_TRIALS} trials compared"),)
     step["parameters"] = {"trials": trials, "committed_trials": KILL9_TRIALS}
-    step.update(compare(reference, document, spec))
+    step.update(compare(reference, document, spec, OPTIONAL[relative]))
+    check_library(step, reference, document)
     rows = document["results"]
     check(step, "the requested number of trials ran", len(rows) == document["trials"] == trials, len(rows))
     check(step, "each trial restarted, or refused an incomplete final line as documented",
           all(r["restart"] in ("started", "refused_incomplete_final_line") for r in rows))
+    started = [r for r in rows if r["restart"] == "started"]
+    refused = [r for r in rows if r["restart"] != "started"]
+    sending = sum(r["producer_still_sending_at_kill"] is True for r in rows)
+    step["observed"] = {"trials": len(rows), "killed while the producer was sending": sending,
+                        "restarted": len(started), "refused to start": len(refused),
+                        "acknowledged commits": sum(r["acknowledged"] for r in rows)}
+    # The minimums, and why they are what they are, are stated in REPRODUCING.md.
+    check(step, "in at least half of the trials the producer was still sending when SIGKILL was sent",
+          2 * sending >= len(rows) > 0, sending)
+    check(step, "at least one trial restarted and had its recovered commits read back",
+          any(r["recovered_commits"] >= 1 for r in started), len(started))
     check(step, "after each restart every recovered head was one of the ledger's",
-          all(r.get("recovered_heads_match_ledger") is True for r in rows if r["restart"] == "started"))
+          all(r.get("recovered_heads_match_ledger") is True for r in started))
+    check(step, "each refused start exited with a non-zero code, and only those have one",
+          all(type(r.get("exit_code")) is int and r["exit_code"] > 0 for r in refused)
+          and not any("exit_code" in r for r in started), [r.get("exit_code") for r in refused])
     check(step, "each trial acknowledged at least as many commits as its kill point",
           all(r["acknowledged"] >= r["killed_after_ack"] for r in rows))
+    totals = [document["trials_killed_while_producer_sending"], document["acknowledged_commits_total"],
+              document["restart_outcomes"]["started"], document["restart_outcomes"]["refused_incomplete_final_line"]]
+    counted = [sending, sum(r["acknowledged"] for r in rows), len(started),
+               sum(r["restart"] == "refused_incomplete_final_line" for r in rows)]
+    check(step, "the totals are those of the trials", totals == counted, {"stated": totals, "counted": counted})
 
 
 OUTCOME = re.compile(r"^(tests/\S+?\.py::.+) (PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)(?: \(.*\))?\s*(?:\[ *\d+%\])?$")
 
 
+# If a test writes to the terminal, that text separates its name from its outcome.
+NAME_ONLY = re.compile(r"^(tests/\S+?\.py::.*\S) *$")
+OUTCOME_ONLY = re.compile(r"^(PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)(?: \(.*\))? +\[ *\d+%\]$")
+# A module that pytest skipped as a whole has no line per test, only one in the summary.
+SKIPPED_MODULE = re.compile(r"^SKIPPED \[\d+\] (tests/\S+?\.py):\d+: ")
+COUNTED = re.compile(r"(\d+) (?:passed|failed|errors?|skipped|xfailed|xpassed)\b")
+
+
 def outcomes(log: str) -> dict[str, str]:
-    return {m.group(1): m.group(2) for m in map(OUTCOME.match, log.splitlines()) if m}
+    lines = log.splitlines()
+    found: dict[str, str] = {}
+    unfinished = None
+    for line in lines:
+        if match := OUTCOME.match(line):
+            found[match.group(1)], unfinished = match.group(2), None
+        elif match := NAME_ONLY.match(line):
+            unfinished = match.group(1)
+        elif unfinished and (match := OUTCOME_ONLY.match(line)):
+            found[unfinished], unfinished = match.group(1), None
+    files = {name.split("::")[0] for name in found}
+    skipped = {m.group(1) for m in map(SKIPPED_MODULE.match, lines) if m}
+    return {**found, **{name: "SKIPPED" for name in sorted(skipped - files)}}
 
 
 def pytest(ctx: Context, step: dict, name: str, *args: str) -> dict[str, str]:
     need_module("pytest", hint="requirements/test.lock or the `test` extra")
     # As root the root-only tests must run: with this set they fail instead of skipping.
-    required = {"ADL_REQUIRE_PRIVSEP": "1"} if ctx.root and platform.system() == "Linux" else {}
+    env = {"ADL_REQUIRE_PRIVSEP": "1"} if ctx.root and platform.system() == "Linux" else {}
     # Its own temporary root: /tmp/pytest-of-USER may be left over from, and owned by, another user.
     with tempfile.TemporaryDirectory(prefix="adl-reproduce-") as temporary:
+        if ctx.user is not None:
+            os.chown(temporary, ctx.user, ctx.user)
+            env["HOME"] = temporary
         _, log = ctx.run(step, name, "-m", "pytest", "-v", "-rs", "-p", "no:cacheprovider", *args,
-                         timeout=2400, COLUMNS="200", PYTEST_DEBUG_TEMPROOT=temporary, **required)
+                         timeout=2400, COLUMNS="200", PYTEST_DEBUG_TEMPROOT=temporary, **env)
     found = outcomes(log)
     lines = log.strip().splitlines()
     step["summary_line"] = lines[-1].strip("= ") if lines else ""
     step["tests"] = found
     step["skipped_tests"] = [line for line in lines if line.startswith("SKIPPED [")]
-    check(step, "tests were collected", bool(found), len(found))
+    counted = sum(map(int, COUNTED.findall(step["summary_line"])))
+    check(step, "the log names every test that pytest counted", len(found) == counted > 0,
+          {"named": len(found), "counted": counted})
     return found
 
 
-GOVERNED_TESTS = ("tests/test_governed_refunds.py", "tests/test_governed_refunds_smoke.py")
+# Outcomes that a manifest may hold. A failing test is never an expected one.
+EXPECTED_OUTCOMES = {"PASSED", "SKIPPED", "XFAIL"}
+PROFILES = ("root+live", "user+live", "root+nolive", "user+nolive")
+
+
+def profile(ctx: Context) -> str:
+    return f"{'root' if ctx.root else 'user'}+{'live' if ctx.live else 'nolive'}"
+
+
+def compare_outcomes(ctx: Context, step: dict, name: str, found: dict[str, str]) -> None:
+    """Compare every test with bench/expected/NAME.json, for the privileges and extras of this run."""
+    relative, selected = f"{EXPECTED}/{name}.json", profile(ctx)
+    raw = (ROOT / relative).read_bytes()
+    manifest = load(raw.decode("utf-8"), relative)
+    if selected not in manifest["profiles"]:
+        raise Failed(f"{relative} has no expected outcomes for {selected}")
+    expected = {test: value if isinstance(value, str) else value[selected]
+                for test, value in manifest["outcomes"].items()
+                if isinstance(value, str) or selected in value}
+    if not expected or not set(expected.values()) <= EXPECTED_OUTCOMES:
+        raise Failed(f"{relative} is empty or holds an outcome that cannot be expected")
+    differences = [{"test": test, "expected": expected.get(test, ABSENT), "observed": found.get(test, ABSENT)}
+                   for test in [*expected, *(t for t in found if t not in expected)]
+                   if expected.get(test) != found.get(test)]
+    step["expected_outcomes"] = {"manifest": relative, "sha256": sha256(raw).hexdigest(), "profile": selected,
+                                 "tests": len(expected), "differences": differences}
+    check(step, f"every test had the outcome that {relative} records for {selected}", not differences,
+          f"{len(differences)} of {len(expected)} differ" if differences else len(expected))
+
+
+def governed_files() -> list[str]:
+    """The test files that need the `live` extra. All others belong to the step `tests`."""
+    return sorted(f"tests/{path.name}" for pattern in ("test_governed_*.py", "test_live_evaluation*.py")
+                  for path in (ROOT / "tests").glob(pattern))
+
+
+def run_tests(ctx: Context, step: dict) -> dict[str, str]:
+    return pytest(ctx, step, "pytest_suite.txt", "tests", *(f"--ignore={f}" for f in governed_files()))
+
+
+def run_governed_tests(ctx: Context, step: dict) -> dict[str, str]:
+    return pytest(ctx, step, "pytest_governed.txt", *governed_files())
 
 
 def tests(ctx: Context, step: dict) -> None:
-    found = pytest(ctx, step, "pytest_suite.txt", "tests", *(f"--ignore={f}" for f in GOVERNED_TESTS))
+    found = run_tests(ctx, step)
+    compare_outcomes(ctx, step, "tests", found)
+    # The custody tests also have a committed log, which is part of the evidence.
     reference = outcomes(committed(step, f"{CUSTODY}/pytest_test_custody.txt"))
     current = {k: v for k, v in found.items() if k.startswith("tests/test_custody.py::")}
     skipped = f"tests/test_custody.py::{ROOT_ONLY_CUSTODY_TEST}"
@@ -317,12 +520,11 @@ def tests(ctx: Context, step: dict) -> None:
 
 def governed_tests(ctx: Context, step: dict) -> None:
     need_live()
-    pytest(ctx, step, "pytest_governed.txt", *GOVERNED_TESTS)
+    compare_outcomes(ctx, step, "governed_tests", run_governed_tests(ctx, step))
 
 
 def need_live() -> None:
-    need_module("langgraph", "langchain_core", "langchain_openai", "openai",
-                hint="requirements/live.lock or the `live` extra, Python 3.11+")
+    need_module(*LIVE_MODULES, hint="requirements/live.lock or the `live` extra, Python 3.11+")
 
 
 def matrix_run(ctx: Context, step: dict) -> tuple[int, dict]:
@@ -340,17 +542,25 @@ def matrix_run(ctx: Context, step: dict) -> tuple[int, dict]:
 
 
 def without_runs(document: dict, keep: Callable[[str], bool]) -> dict:
-    # Keyed by name, so that a missing or reordered run cannot shift the comparison.
-    return {**document, "runs": {r["name"]: r for r in document["runs"] if keep(r["name"])}}
+    # Keyed by name, so that a missing or reordered run cannot shift the comparison. A second run
+    # of the same name gets a key of its own and is then a difference.
+    runs: dict[str, dict] = {}
+    for run in filter(lambda r: keep(r["name"]), document["runs"]):
+        count = sum(r["name"] == run["name"] for r in runs.values())
+        runs[run["name"] + (f" (repeated {count})" if count else "")] = run
+    return {**document, "runs": runs}
 
 
 def matrix(ctx: Context, step: dict) -> None:
     need_live()
     code, document = matrix_run(ctx, step)
-    reference = json.loads(committed(step, MATRIX))
+    reference = load(committed(step, MATRIX), MATRIX)
     spec = (*SPECS[MATRIX], ("all_passed", "covers the separate-users run too; compared in that step"))
     step.update(compare(without_runs(reference, lambda n: n != SEPARATE_RUN),
                         without_runs(document, lambda n: n != SEPARATE_RUN), spec))
+    check_timings(step)
+    step["reported"] = {f"{side} working_tree_clean": d["environment"]["working_tree_clean"]
+                        for side, d in (("committed", reference), ("regenerated", document))}
     not_passed = [r["name"] for r in document["runs"] if not r["passed"]]
     # Without root the script itself records the separate-users run as not run and exits 1.
     allowed = [] if ctx.root else [SEPARATE_RUN]
@@ -362,9 +572,10 @@ def matrix_separate_users(ctx: Context, step: dict) -> None:
     need_root()
     need_live()
     _, document = matrix_run(ctx, step)
-    reference = json.loads(committed(step, MATRIX))
+    reference = load(committed(step, MATRIX), MATRIX)
     step.update(compare(without_runs(reference, lambda n: n == SEPARATE_RUN),
                         without_runs(document, lambda n: n == SEPARATE_RUN), SPECS[MATRIX]))
+    check_timings(step)
     row = next((r for r in document["runs"] if r["name"] == SEPARATE_RUN), {})
     uids = row.get("isolation", {}).get("uids", {})
     tested = row.get("isolation", {}).get("check", {}).get("tested_as", {})
@@ -411,21 +622,45 @@ def execute(ctx: Context, name: str, title: str, function: Callable[[Context, di
 # ---------------------------------------------------------------------------------------
 def git(*args: str) -> Optional[str]:
     try:  # safe.directory: under sudo the checkout belongs to another user
-        done = subprocess.run(["git", "-c", f"safe.directory={ROOT}", "-C", str(ROOT), *args],
-                              capture_output=True, text=True)
+        done = subprocess.run(["git", "-c", f"safe.directory={ROOT}", "-c", "core.quotepath=false",
+                               "-C", str(ROOT), *args], capture_output=True, text=True)
     except OSError:
         return None
-    return done.stdout.strip() if done.returncode == 0 else None
+    return done.stdout.strip("\n") if done.returncode == 0 else None
 
 
-def source() -> dict:
-    status = git("status", "--porcelain")
-    commit = git("rev-parse", "HEAD")
-    return {"commit": commit or os.environ.get("ADL_SOURCE_COMMIT") or None,
-            "commit_from": "git" if commit else "ADL_SOURCE_COMMIT, not checked" if
-            os.environ.get("ADL_SOURCE_COMMIT") else None,
-            "working_tree_clean": None if status is None else status == "",
-            "decision_ledger_tree": git("rev-parse", "HEAD:decision_ledger")}
+def git_root() -> Optional[str]:
+    """The repository of this checkout; not one that merely surrounds an unpacked export."""
+    top = git("rev-parse", "--show-toplevel")
+    return top if top and Path(top).resolve() == ROOT.resolve() else None
+
+
+LOCAL_CHANGES = " with local changes"  # how the container wrapper marks a commit
+
+
+def source(out: Optional[Path] = None) -> dict:
+    """Which commit the files are from, and what differs from it. ``out`` is not a difference."""
+    library = tree_hash(ROOT / "decision_ledger") if (ROOT / "decision_ledger").is_dir() else None
+    if git_root() is not None:
+        ours = [f":(exclude,literal){out.relative_to(ROOT)}"] if out and out.is_relative_to(ROOT) and out != ROOT else []
+        status = git("status", "--porcelain", "--untracked-files=all", "--", ".", *ours)
+        return {"commit": git("rev-parse", "HEAD"), "commit_from": "git",
+                "working_tree_clean": None if status is None else status == "",
+                "changed_files": (status or "").splitlines(), "decision_ledger_tree": library}
+    stated = os.environ.get("ADL_SOURCE_COMMIT", "")
+    changed = stated.endswith(LOCAL_CHANGES)
+    commit = stated[:-len(LOCAL_CHANGES)] if changed else stated
+    known = re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit) is not None
+    return {"commit": commit if known else None,
+            "commit_from": "ADL_SOURCE_COMMIT, not checked" if known else None,
+            "working_tree_clean": not changed if known else None,
+            "changed_files": [c for c in os.environ.get("ADL_SOURCE_CHANGES", "").split("; ") if c] if changed else [],
+            "decision_ledger_tree": library}
+
+
+def is_evidence(change: str) -> bool:
+    """Does this line of `git status --porcelain` concern a committed result or expectation?"""
+    return re.search(r"(^|[ \"])bench/((\S+/)?results|\S+/reference|expected)/", change) is not None
 
 
 def cut(text: str, limit: int) -> str:
@@ -437,9 +672,20 @@ def short(value: Any) -> str:
 
 
 def summary(report: dict) -> str:
+    origin = report["source"]
+    note = ", commit not checked" if origin["commit"] and origin["commit_from"] != "git" else ""
     lines = [f"Reproduction, tier {report['tier']}: {report['result']} (exit {report['exit_code']})",
-             f"commit {report['source']['commit'] or 'unknown'}, Python {report['environment']['python']}, "
-             f"{report['environment']['platform']}, euid {report['environment']['euid']}", ""]
+             f"commit {origin['commit'] or 'unknown'}{note}, Python {report['environment']['python']}, "
+             f"{report['environment']['platform']}, euid {report['environment']['euid']}"]
+    changes = origin["changed_files"]
+    evidence, others = [c for c in changes if is_evidence(c)], [c for c in changes if not is_evidence(c)]
+    if origin["working_tree_clean"] is False:
+        lines.append("local changes" + ("" if changes else ", but which files was not recorded"))
+    lines += [f"  COMMITTED EVIDENCE MODIFIED: {c}" for c in evidence]
+    lines += [f"  {c}" for c in others[:SUMMARY_ROWS]]
+    if len(others) > SUMMARY_ROWS:
+        lines.append(f"  ... and {len(others) - SUMMARY_ROWS} more, all in reproduction-report.json")
+    lines.append("")
     for step in report["steps"]:
         counts = []
         if "deterministic_fields" in step:
@@ -460,6 +706,15 @@ def summary(report: dict) -> str:
                          f"committed {short(row['committed'])}, regenerated {short(row['regenerated'])}")
         if len(rows) > SUMMARY_ROWS:
             lines.append(f"            ... and {len(rows) - SUMMARY_ROWS} more, all in reproduction-report.json")
+        differences = step.get("expected_outcomes", {}).get("differences", [])
+        for row in differences[:SUMMARY_ROWS]:
+            lines.append(f"            {cut(row['test'], 160)}: expected {row['expected']}, observed {row['observed']}")
+        if len(differences) > SUMMARY_ROWS:
+            lines.append(f"            ... and {len(differences) - SUMMARY_ROWS} more, all in reproduction-report.json")
+        if "observed" in step:
+            lines.append("            observed: " + ", ".join(f"{k} {v}" for k, v in step["observed"].items()))
+        lines += [f"            reported: {k} = {json.dumps(v)}" for k, v in step.get("reported", {}).items()
+                  if v is k.endswith("_modified")]
         lines += [f"            check failed: {c['check']}: {short(c['detail'])}"
                   for c in step.get("checks", ()) if not c["passed"]]
         if "failure" in step:
@@ -471,13 +726,85 @@ def summary(report: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def verdict(steps: list[dict]) -> tuple[str, int]:
+def verdict(steps: list[dict], origin: dict, trials: int) -> tuple[str, int]:
+    """The exit codes are explained at the top of this file and in REPRODUCING.md."""
     states = {s["status"] for s in steps}
+    reduced = f" (REDUCED: {trials} of {KILL9_TRIALS} kill -9 trials)" if trials != KILL9_TRIALS else ""
     if states & {"mismatch", "failed"}:
-        return "NOT REPRODUCED", 1
+        return "NOT REPRODUCED" + reduced, 1
     if "skipped" in states:
-        return "INCOMPLETE", 3
-    return "REPRODUCED", 0
+        return "INCOMPLETE" + reduced, 3
+    if not origin["commit"]:
+        text, code = f"REPRODUCED{reduced} AT AN UNKNOWN COMMIT", 5
+    elif origin["working_tree_clean"] is not True:
+        text, code = f"REPRODUCED WITH LOCAL CHANGES{reduced} to {origin['commit']}", 5
+    else:
+        text, code = f"REPRODUCED{reduced} at {origin['commit']}", 0
+    if origin["commit"] and origin["commit_from"] != "git":
+        text += ", commit not checked"
+    return text, 4 if reduced else code
+
+
+# ---------------------------------------------------------------------------------------
+# Expected test outcomes
+# ---------------------------------------------------------------------------------------
+# Put on PYTHONPATH as sitecustomize.py, so that child processes of a test miss the extra too.
+WITHOUT_LIVE = f"""from importlib.machinery import PathFinder
+find = PathFinder.find_spec
+PathFinder.find_spec = classmethod(lambda cls, name, path=None, target=None:
+                                   None if name.split(".")[0] in {LIVE_MODULES!r} else find(name, path, target))
+"""
+
+
+def write_expected(out: Path) -> int:
+    """Run both test steps as root and as an ordinary user, with and without the `live` extra."""
+    if platform.system() != "Linux" or os.geteuid() != 0 or missing("pytest", *LIVE_MODULES):
+        print("ERROR --write-expected needs Linux, root, pytest and the `live` extra", file=sys.stderr)
+        return 2
+    blocked = out / "without-live"
+    blocked.mkdir()
+    (blocked / "sitecustomize.py").write_text(WITHOUT_LIVE, encoding="utf-8")
+    user = int(os.environ.get("SUDO_UID", 0)) or 65534  # whoever called sudo, or nobody
+    runs: dict[str, dict[str, dict[str, str]]] = {"tests": {}, "governed_tests": {}}
+    for selected in PROFILES:
+        for name, function in (("tests", run_tests), ("governed_tests", run_governed_tests)):
+            if name == "governed_tests" and selected.endswith("+nolive"):
+                continue  # the step is skipped there
+            directory = out / f"{name}-{selected}"
+            directory.mkdir()
+            ctx = Context(directory, KILL9_TRIALS)
+            ctx.root, ctx.live = selected.startswith("root"), selected.endswith("+live")
+            if not ctx.root:
+                # A login's environment: root's may point to files that only root can read.
+                ctx.user = user
+                ctx.env = {k: v for k, v in ctx.env.items()
+                           if k in ("PATH", "LANG", "PYTHONPATH", "PYTHONDONTWRITEBYTECODE", "NO_COLOR")}
+            if not ctx.live:
+                ctx.env["PYTHONPATH"] = os.pathsep.join([str(blocked), ctx.env["PYTHONPATH"]])
+            print(f"running {name} as {selected}", file=sys.stderr, flush=True)
+            step: dict = {}
+            found = function(ctx, step)
+            print(f"  {step['summary_line']}", *step["skipped_tests"], sep="\n  ", file=sys.stderr, flush=True)
+            unexpected = {t: o for t, o in found.items() if o not in EXPECTED_OUTCOMES}
+            if unexpected or "failure" in step or not all(c["passed"] for c in step["checks"]):
+                why = unexpected or step.get("failure") or [c for c in step["checks"] if not c["passed"]]
+                print(f"ERROR nothing written; see {directory}: {why}", file=sys.stderr)
+                return 1
+            runs[name][selected] = found
+    for name, by_profile in runs.items():
+        merged: dict[str, Any] = {}
+        for test in sorted({t for found in by_profile.values() for t in found}):
+            row = {p: found[test] for p, found in by_profile.items() if test in found}
+            same_everywhere = len(row) == len(by_profile) and len(set(row.values())) == 1
+            merged[test] = next(iter(row.values())) if same_everywhere else row
+        target = ROOT / EXPECTED / f"{name}.json"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps({
+            "format": "adl-expected-outcomes/1",
+            "written_by": "scripts/reproduce.py --write-expected; do not edit by hand",
+            "profiles": list(by_profile), "outcomes": merged}, indent=1) + "\n", encoding="utf-8")
+        print(f"wrote {target}: {len(merged)} tests. Review the difference before committing it.")
+    return 0
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -485,7 +812,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--tier", choices=(CORE, PRIVILEGED, GOVERNED, ALL), default=CORE)
     parser.add_argument("--out", type=Path, help="new or empty directory (default: runs/reproduce-TIME)")
     parser.add_argument("--kill9-trials", type=int, default=KILL9_TRIALS, metavar="N",
-                        help=f"1 to {KILL9_TRIALS} (default); fewer is faster and compares only the first N trials")
+                        help=f"1 to {KILL9_TRIALS} (default); fewer compares only the first N and never exits 0")
+    parser.add_argument("--write-expected", action="store_true",
+                        help="regenerate bench/expected/ instead of comparing (Linux, root, `live` extra)")
     args = parser.parse_args(argv)
     if not 1 <= args.kill9_trials <= KILL9_TRIALS:
         parser.error(f"--kill9-trials must be between 1 and {KILL9_TRIALS}")
@@ -497,10 +826,16 @@ def main(argv: Optional[list[str]] = None) -> int:
     except OSError as exc:
         parser.error(f"cannot use {out}: {exc}")
 
+    if args.write_expected:
+        return write_expected(out)
     ctx = Context(out, args.kill9_trials)
+    if args.tier in (GOVERNED, ALL) and ctx.root and ctx.live and platform.system() == "Linux" \
+            and not others_can_run_python():
+        parser.error(f"other users cannot run {sys.executable}, which the runs under separate users need. "
+                     "Put the checkout and its virtual environment where they can, for example below /srv")
     report: dict = {
         "format": "adl-reproduction-report/1", "tier": args.tier, "result": None, "exit_code": None,
-        "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "source": source(),
+        "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "source": source(out),
         "environment": {"python": platform.python_version(), "platform": platform.platform(),
                         "cpu_count": os.cpu_count(), "euid": os.geteuid() if hasattr(os, "geteuid") else None},
         "not_in_tier": [name for name, _, tiers, _ in STEPS if args.tier not in tiers], "steps": []}
@@ -510,7 +845,11 @@ def main(argv: Optional[list[str]] = None) -> int:
             report["steps"].append(execute(ctx, name, title, function))
             print(f"  {report['steps'][-1]['status']}", file=sys.stderr, flush=True)
     report["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    report["result"], report["exit_code"] = verdict(report["steps"])
+    after = source(out)
+    if after != report["source"]:  # edited, or another commit checked out, while the steps ran
+        changes = dict.fromkeys([*report["source"]["changed_files"], *after["changed_files"], "changed during the run"])
+        report["source"].update(working_tree_clean=False, changed_files=list(changes))
+    report["result"], report["exit_code"] = verdict(report["steps"], report["source"], args.kill9_trials)
     (out / "reproduction-report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     text = summary(report)
     (out / "summary.txt").write_text(text, encoding="utf-8")

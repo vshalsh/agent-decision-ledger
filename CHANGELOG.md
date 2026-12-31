@@ -6,6 +6,9 @@
   is not declared machine-dependent with the committed results; `REPRODUCING.md` maps claims to
   commands and results. Added hashed lock files, a container recipe, a CI job, citation and
   archive metadata, and `docs/RELEASE.md`.
+- `reproduce.py` compares the outcome of every test with `bench/expected/`, checks that fields it does
+  not compare still exist in the same structure, and has separate statuses and exit codes for
+  a reduced run, a modified tree and an unknown commit.
 - Committed the output of `bench/reproduce_integrity.py`, of which only a summary existed.
 - Library, ledger format and existing results are unchanged.
 

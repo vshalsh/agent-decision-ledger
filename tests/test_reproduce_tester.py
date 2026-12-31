@@ -177,7 +177,6 @@ def defect(reason):
     return pytest.mark.xfail(strict=True, reason=reason)
 
 
-@defect("a whole excluded block can disappear unnoticed")
 @pytest.mark.parametrize("relative, path", [
     (f"{C}/latency.json", "results.0.deltas.0.direct_post"),
     (f"{C}/refusals.json", "environment"),
@@ -187,12 +186,10 @@ def test_a_missing_excluded_block_is_noticed(relative, path):
     assert reproduce.compare(document, removed(document, path), reproduce.SPECS[relative])["mismatches"]
 
 
-@defect("a list and an object with keys 0, 1 flatten to the same leaves")
 def test_a_list_turned_into_an_object_is_a_mismatch():
     assert reproduce.compare({"x": [1, 2]}, {"x": {"0": 1, "1": 2}}, ())["mismatches"]
 
 
-@defect("without_runs keys runs by name, so an extra run of the same name is dropped")
 def test_a_duplicated_matrix_run_is_noticed():
     document = read(reproduce.MATRIX)
     doubled = {**document, "runs": [{**document["runs"][0], "passed": False}, *document["runs"]]}
@@ -200,20 +197,17 @@ def test_a_duplicated_matrix_run_is_noticed():
     assert reproduce.without_runs(document, everything) != reproduce.without_runs(doubled, everything)
 
 
-@defect("the governed tests have no expected outcomes: all of them skipped counts as matched")
 def test_governed_tests_that_all_skip_do_not_match(tmp_path, monkeypatch):
     monkeypatch.setattr(reproduce, "need_live", lambda: None)
     log = "tests/test_governed_refunds.py::test_a SKIPPED (x) [100%]\n== 1 skipped in 0.1s ==\n"
     assert step_of(tmp_path, reproduce.governed_tests, log)["status"] != "matched"
 
 
-@defect("outcomes outside tests/test_custody.py are not compared")
 def test_a_disappeared_non_custody_test_is_noticed(tmp_path):
     # The suite's log holds the custody tests only: test_grounding and the rest are gone.
     assert step_of(tmp_path, reproduce.tests, (ROOT / LOG).read_text())["status"] != "matched"
 
 
-@defect("nothing checks that SIGKILL landed while the producer was still sending")
 def test_kill9_without_a_kill_during_the_burst_does_not_match(tmp_path):
     document = read(f"{C}/kill9.json")
     document["trials_killed_while_producer_sending"] = 0
@@ -228,7 +222,6 @@ def _run_main(tmp_path, monkeypatch, capsys, function, *args):
     return code, capsys.readouterr().out
 
 
-@defect("one kill -9 trial of 50 prints REPRODUCED with no mention of the reduction")
 def test_a_reduced_kill9_run_is_not_reported_as_the_full_one(tmp_path, monkeypatch, capsys):
     document = read(f"{C}/kill9.json")
     document["results"], document["trials"] = document["results"][:1], 1
@@ -252,7 +245,6 @@ needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
 
 
 @needs_git
-@defect("summary.txt does not say that the working tree was modified")
 def test_the_summary_says_when_the_tree_is_modified(tmp_path, monkeypatch, capsys):
     tree = tmp_path / "tree"
     tree.mkdir()
@@ -265,7 +257,6 @@ def test_the_summary_says_when_the_tree_is_modified(tmp_path, monkeypatch, capsy
 
 
 @needs_git
-@defect("an export unpacked inside another repository records that repository's commit")
 def test_an_export_inside_another_repository_has_no_commit(tmp_path, monkeypatch):
     _git(tmp_path, "init", "-q")
     _git(tmp_path, "commit", "-q", "--allow-empty", "-m", "unrelated")

@@ -1,9 +1,10 @@
 # Reruns the committed evidence and compares it (scripts/reproduce.py, REPRODUCING.md).
 # Usually called through scripts/reproduce-in-container.sh. By hand, from the repository root:
-#   docker build --platform linux/amd64 -f Dockerfile.reproduce -t adl-reproduce .
+#   docker build --platform linux/amd64 -f Dockerfile.reproduce -t adl-reproduce \
+#     --build-arg SOURCE_COMMIT="$(git rev-parse HEAD)" .      # from a clean checkout; without it: exit 5
 #   docker run --network none --name r adl-reproduce                          # tier governed
 #   docker run --network none --name r --user root adl-reproduce --tier all   # two-user runs too
-#   docker cp r:/out ./reproduction-output
+#   mkdir -p runs && docker cp r:/out runs/by-hand
 #
 # The base image is pinned by exact tag, not by digest: the registry could not be reached when
 # this file was written. A tag can be moved. docs/RELEASE.md has the step that adds the digest.
@@ -25,9 +26,11 @@ RUN chmod -R a+rX /src \
     && useradd --uid 10001 --create-home reproducer \
     && install -d -o reproducer -g reproducer -m 0755 /out
 
-# .git is not in the image. The wrapper passes the commit; nothing in the image checks it.
+# .git is not in the image. The wrapper passes the commit, and the changed files if there are
+# any. Nothing in the image checks them, and the report says so.
 ARG SOURCE_COMMIT=""
-ENV ADL_SOURCE_COMMIT=$SOURCE_COMMIT
+ARG SOURCE_CHANGES=""
+ENV ADL_SOURCE_COMMIT=$SOURCE_COMMIT ADL_SOURCE_CHANGES=$SOURCE_CHANGES
 
 USER reproducer
 ENTRYPOINT ["python", "scripts/reproduce.py", "--out", "/out"]

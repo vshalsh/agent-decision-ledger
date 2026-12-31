@@ -507,15 +507,16 @@ FAIL reconcile: 432 records checked, 5 mismatches, 3 refunds
 ## Reproducing the evidence
 
 [REPRODUCING.md](REPRODUCING.md) lists each claim with its command, its committed result, and
-what it does not show. One command reruns the scripts and compares every field that does not
-depend on the machine:
+what it does not show. One command reruns the scripts, compares every value that does not
+depend on the machine, and compares the outcome of every test with a committed list:
 
 ```sh
 scripts/reproduce-in-container.sh             # with Docker
-python scripts/reproduce.py --tier core       # without; needs only pytest
+python3 scripts/reproduce.py --tier core      # without; needs only pytest
 ```
 
-It exits 0 only if every compared field matched. At present the tiers with the governed-refunds
+It exits 0 only if every step ran in full on a clean tree and nothing differed; the other codes are
+explained [there](REPRODUCING.md#what-reproduced-means-and-does-not-mean). At present the tiers with the governed-refunds
 matrix exit 1 because of one [known difference](REPRODUCING.md#known-difference).
 
 ## Development

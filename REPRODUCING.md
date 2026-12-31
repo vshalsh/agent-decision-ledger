@@ -2,45 +2,95 @@
 
 This file maps each claim the repository's evidence supports to the command that produces it,
 the committed result, and what the claim does not show. `scripts/reproduce.py` reruns the
-scripts and compares what they produce with the committed files, field by field.
+scripts, compares what they produce with the committed files field by field, and compares the
+outcome of every test with a committed list.
 
 ## One command
 
 In a container (Docker, network needed only for the build):
 
 ```sh
-scripts/reproduce-in-container.sh                  # tier governed, unprivileged user
-scripts/reproduce-in-container.sh all out-all      # tier all, root inside the container
+scripts/reproduce-in-container.sh                       # tier governed, unprivileged user
+scripts/reproduce-in-container.sh all runs/all-1        # tier all, root inside the container
 ```
 
-Without a container, on Linux x86_64 with CPython 3.12:
+The output goes to a new directory below `runs/`, which Git and the image build ignore, or to
+the second argument. Without a container, on Ubuntu 24.04 x86_64 (CPython 3.12):
 
 ```sh
+sudo apt-get install -y git openssl python3.12-venv
 python3.12 -m venv .venv
-.venv/bin/pip install --require-hashes --only-binary :all: -r requirements/test.lock -r requirements/live.lock
+.venv/bin/python -m pip install --require-hashes --only-binary :all: -r requirements/test.lock -r requirements/live.lock
 .venv/bin/python scripts/reproduce.py --tier governed
-sudo .venv/bin/python -B scripts/reproduce.py --tier all     # Linux, root
+sudo .venv/bin/python -B scripts/reproduce.py --tier all
 ```
+
+As root, the runs under separate users start this interpreter under other user ids. On Ubuntu a
+home directory is closed to other users, so for the last command clone to a place that is
+open to them, for example a directory below `/srv` that you own; otherwise it stops with exit code 2.
 
 | Tier | Adds | Needs |
 |---|---|---|
 | `core` | integrity, five modes, refusals, kill -9, test suite without the governed-refunds tests | pytest |
 | `privileged` | core + custodian and agent as two users | Linux, root |
 | `governed` | core + seven scripted governed-refunds runs and their tests | the `live` extra, Python 3.11+ |
-| `all` (about 20 min) | all of the above + the scripted run under three users + custody latency | Linux, root, the `live` extra |
+| `all` | all of the above + the scripted run under three users + custody latency | Linux, root, the `live` extra |
 
-`--kill9-trials N` shortens the kill -9 step; it then compares only the first N trials.
 The output directory (`--out`, default `runs/reproduce-TIME`) gets `reproduction-report.json`,
 `summary.txt` and every regenerated file and log.
 
-**Exit code.** 0: every step of the tier ran and every compared field matched. 1: a field
-differed, a check failed or a step crashed. 3: nothing differed, but a step was skipped, for
-example for lack of root. A skipped step is never counted as passed.
+## What "reproduced" means and does not mean
 
-**What is compared.** Everything, except the fields that `SPECS` in `scripts/reproduce.py`
-names as machine-dependent, each with its reason: timings, environment blocks, ports, user ids,
-and in the kill -9 trials the values that depend on when the signal lands. The report lists
-those with both values.
+The first line of `summary.txt` has the status. The first row that applies wins.
+
+| Exit | Status | Meaning |
+|---|---|---|
+| 1 | `NOT REPRODUCED` | a value, a test outcome or a check differed, something was missing, or a step crashed |
+| 2 | none | usage error; nothing was run |
+| 3 | `INCOMPLETE` | nothing differed, but a step of the tier was skipped, for example for lack of root |
+| 4 | `REPRODUCED (REDUCED: 1 of 50 kill -9 trials)` | nothing differed, in a run made smaller with `--kill9-trials` |
+| 5 | `REPRODUCED WITH LOCAL CHANGES` | nothing differed, but the files are not those of a commit; the changed ones are listed, committed evidence first |
+| 5 | `REPRODUCED AT AN UNKNOWN COMMIT` | nothing differed, but there is no Git checkout to name a commit, as in an unpacked archive |
+| 0 | `REPRODUCED at <commit>` | every step of the tier ran in full, from a clean tree, and nothing differed |
+
+**Only exit code 0 supports a citation**, and only for the tier named in the same line. The line lists no
+other tier; the steps not run are at the end of the summary. `commit not checked` after the commit means that the
+caller stated it in `ADL_SOURCE_COMMIT`, as the container wrapper does. An archive without `.git`
+can be run in the same way after comparing it with the tag ([docs/RELEASE.md](docs/RELEASE.md)).
+
+The container wrapper returns the same codes, and 10 if the image could not be built or 11 if the container left
+no report. After those two nothing is known about the evidence.
+
+**Compared.**
+
+- Every value in a regenerated result, except those that `SPECS` in `scripts/reproduce.py` lists with a
+  reason: timings, the environment block, ports, user ids, and in the kill -9 trials what depends on when the
+  signal lands. For these, the field must still exist, in the same objects and in lists of the same length,
+  and a timing must be a number. The report lists both values.
+- Which version of the library was measured: `environment.decision_ledger_tree` in each custody result must be the
+  Git tree id computed from the files in `decision_ledger/`. The matrix and the integrity
+  result record no such id.
+- The outcome of every test, with [`bench/expected/`](bench/expected/). A test that is missing, new, skipped or failing
+  where the list says otherwise is a mismatch and is named.
+
+**It does not mean** that the timings were similar, that the tests or scripts check the right thing, that a
+claim holds beyond its "Does not show" column, or that a live language model run was repeated.
+
+### Expected test outcomes
+
+`bench/expected/tests.json` and `governed_tests.json` hold test id and outcome for four
+situations: as root or as an ordinary user, with or without the `live` extra. They hold for Linux with Git
+and `openssl` installed; elsewhere tests may skip, and the run then reports a mismatch. To write both files again
+(Linux, root, `live` extra; about 30 min):
+
+```sh
+sudo .venv/bin/python -B scripts/reproduce.py --write-expected
+```
+
+Do this in every change that adds, removes or renames a test, or that changes which tests skip, and
+review the difference like code: a test that disappears from these files is no longer required. The command
+writes nothing if a test fails. Files named `tests/test_governed_*.py` and `tests/test_live_evaluation*.py` go into
+`governed_tests.json`, all others into `tests.json`. After a merge conflict take either side, then run it.
 
 ### Known difference
 
@@ -48,17 +98,19 @@ those with both values.
 commit `b96b27c` stopped sending a sampling temperature and made `run.json` say so. On the
 current code `runs[*].model.temperature` is therefore `null` in all eight runs, where the
 committed file has `0`. Nothing else that is compared differs. The committed file has been left
-as it is, so the tiers `governed` and `all` **exit 1** until it is regenerated.
+as it is, so the tiers `governed` and `all` report `NOT REPRODUCED` and
+**exit 1** until it is regenerated.
 
 ## Claims
 
 Runtimes are from one run on a virtual machine with 2 shared CPUs. "Fixed" means the value must
 be equal on every machine. "Varies" means a measurement of one machine. JSON paths are relative to the
-result file named in the same row. Commands run from the repository root.
+result file named in the same row. Commands run from the repository root and need only what the row says; those with `.venv`
+need the virtual environment from "One command".
 
 ### Integrity of the ledger
 
-Command: `python bench/reproduce_integrity.py .` · result: `bench/results/integrity.jsonl`
+Command: `python3 bench/reproduce_integrity.py .` · result: `bench/results/integrity.jsonl`
 (one JSON document per line) · about 5 s · no privileges · all values fixed.
 
 Until ticket L-009 only the numbers in `bench/README.md` were committed. The result file was
@@ -70,11 +122,11 @@ generated at `4ed5839`; `reproduce.py` checks new output against both.
 | 528 of 528 single-bit mutations (two per entry, fixed seed) are detected and located at the right entry, by ADL and by the separate routine | line 1: `mutations`, `detected`, `localized`, `independent_localized`, `reasons` | that every possible change is detected: this is a sample of one-bit changes without rehashing |
 | Deleting entry 100, swapping entries 100 and 101, and cutting the last newline break the chain at entry 100, 100 and 264 | lines 2, 3, 6: `chain` | who made the change |
 | Deleting the last 64 entries, emptying the file, and rehashing the chain after an edit all **pass** a chain-only check, and are rejected only against a recorded head | lines 4, 5, 7: `chain.ok`, `anchored.status` | protection without a head kept outside the agent's reach |
-| The HTML report shows the same 264 rows as the ledger | line 8: `rows`, `exact_rows`, `kinds` | that the recorded content is true |
+| The HTML report has 264 rows, and their sequence number, kind, actor and timestamp equal those of the ledger entries, in order | line 8: `rows`, `exact_rows`, `kinds` | that payload, grounding and hashes are rendered correctly: this script does not compare them. That the recorded content is true |
 
 ### Checkpoints: 13 scenarios in five modes
 
-Command: `python bench/custody/five_modes.py` · result: `bench/custody/results/five_modes.json`
+Command: `python3 bench/custody/five_modes.py` · result: `bench/custody/results/five_modes.json`
 · about 6 s · no privileges · all values fixed except `environment`.
 
 | Claim | JSON path | Does not show |
@@ -88,19 +140,29 @@ Command: `python bench/custody/five_modes.py` · result: `bench/custody/results/
 
 | Claim | Command | Result and JSON path | Runtime | Privileges | Values | Does not show |
 |---|---|---|---|---|---|---|
-| 15 of 15 commits that do not extend the latest commitment are refused with the stated code, and journal and commitment stay unchanged | `python bench/custody/refusals.py` | `bench/custody/results/refusals.json`: `attempts`, `refused_with_state_unchanged`, `results[*].observed` | 1 s | none | fixed | that committed records are true |
-| Running as another user, the agent is denied 17 of 17 operations on the custodian's state, code and process, while its commit over HTTP succeeds | `sudo python bench/custody/privsep.py` | `bench/custody/results/privsep.json`: `operations_denied`, `denials[*].errno`, `commit_over_http_succeeded` | 1 s | root, Linux | fixed; user ids and Python version vary | separate administration: root on the machine can do all of it. Only these 17 operations were tried |
-| In 50 trials of SIGKILL during a burst of commits, no acknowledged commit was lost | `python bench/custody/kill9.py` | `bench/custody/results/kill9.json`: `lost_acknowledged_commits_total`, `results[*].lost_acknowledged`; kill points `results[*].killed_after_ack` | 50 s | none | the zeros and the kill points are fixed. `acknowledged_commits_total` (5,529 in the committed run) **varies** | power loss, kernel crash or disk failure; only the process is killed |
-| Commit latency depends mainly on the size of the delta when posted directly, while full verification grows with the ledger | `python bench/custody/latency.py` | `bench/custody/results/latency.json`: `results[*].deltas[*].direct_post`, `.client_commit_file`, `results[*].full_verify_local` | 2 to 3 min | none | sizes and byte counts are fixed, **all times vary** and are never compared | networks, other storage, concurrent clients. `client_commit_file` also reads the whole file, so it grows too |
+| 15 of 15 commits that do not extend the latest commitment are refused with the stated code, and journal and commitment stay unchanged | `python3 bench/custody/refusals.py` | `bench/custody/results/refusals.json`: `attempts`, `refused_with_state_unchanged`, `results[*].observed` | 1 s | none | fixed | that committed records are true |
+| Running as another user, the agent is denied 17 of 17 operations on the custodian's state, code and process, while its commit over HTTP succeeds | `sudo .venv/bin/python -B bench/custody/privsep.py` | `bench/custody/results/privsep.json`: `operations_denied`, `denials[*].errno`, `commit_over_http_succeeded` | 1 s | root, Linux | fixed; user ids and Python version vary | separate administration: root on the machine can do all of it. Only these 17 operations were tried |
+| In 50 trials the custodian was killed with SIGKILL after a seeded number of acknowledged commits, and none of those was lost. In the committed run the producer was still sending in all 50, and all 50 restarted; see the minimums below | `python3 bench/custody/kill9.py` | `bench/custody/results/kill9.json`: `lost_acknowledged_commits_total`, `results[*].lost_acknowledged`; kill points `results[*].killed_after_ack` | 50 s | none | the zeros and the kill points are fixed. `acknowledged_commits_total` (5,529 in the committed run), `trials_killed_while_producer_sending` and `restart_outcomes` **vary** | power loss, kernel crash or disk failure; only the process is killed |
+| Commit latency depends mainly on the size of the delta when posted directly, while full verification grows with the ledger | `python3 bench/custody/latency.py` | `bench/custody/results/latency.json`: `results[*].deltas[*].direct_post`, `.client_commit_file`, `results[*].full_verify_local` | about 2 min | none | sizes and byte counts are fixed, **all times vary** and are never compared | networks, other storage, concurrent clients. `client_commit_file` also reads the whole file, so it grows too |
+
+**Minimums for the kill -9 trials.** Where a kill lands depends on the machine, so `reproduce.py` prints the
+observed counts and requires only:
+
+| Minimum | Why |
+|---|---|
+| the producer was still sending in at least half of the trials | Otherwise the run was not about a kill during a burst. The producer has 2,000 commits and the kill follows at most 200 acknowledgements and a 10 ms wait, so on any machine it should be all of them. Half leaves room for a stalled machine |
+| at least one trial restarted and had its recovered commits read back, and in every such trial each recovered head was the ledger's | Refusing a journal whose last line is cut off is documented behaviour and may happen in any trial. If all were refused, recovery was never exercised |
+| every refused start had a non-zero exit code | a refusal that looks like success to a supervisor is a defect |
 
 `tests/test_custody.py` covers restart, journal tampering and the protocol. The committed log
-`bench/custody/results/pytest_test_custody.txt` (90 passed, as root) is compared test by test.
+`bench/custody/results/pytest_test_custody.txt` (90 passed, as root) is compared test by test,
+in addition to the expected outcomes.
 `pytest_full_suite.txt` records totals at the older commits it names, on four Python versions. The suite
 has grown since, so those totals are not compared.
 
 ### Scripted governed refunds
 
-Command: `sudo python -B bench/governed/scripted_matrix.py -o FILE` (without `-o` it overwrites
+Command: `sudo .venv/bin/python -B bench/governed/scripted_matrix.py -o runs/matrix.json` (without `-o` it overwrites
 the committed file) · result: `bench/governed/results/scripted_matrix.json` · about 85 s · needs
 the `live` extra; root only for the last run. Counts, refusals and outcomes are fixed; `timings` in
 seconds and milliseconds, ports and user ids vary.
@@ -121,10 +183,10 @@ committed for the first two; the claim is that the tests pass.
 
 | Verifier | Command | Runtime | Privileges | Does not show |
 |---|---|---|---|---|
-| Chain recompute, by a separate implementation, with 60 random one-byte mutations located | `python -m pytest tests/test_grounding.py::test_chain_recompute` | seconds | none | truth of the content |
-| Report fidelity: rows, counts and citations in the HTML equal the ledger | `python -m pytest tests/test_grounding.py::test_report_counts_match_ledger` | seconds | none | truth of the content |
+| Chain recompute, by a separate implementation, with 60 random one-byte mutations located | `.venv/bin/python -m pytest tests/test_grounding.py::test_chain_recompute` | seconds | none | truth of the content |
+| Report fidelity: rows, counts and citations in the HTML equal the ledger | `.venv/bin/python -m pytest tests/test_grounding.py::test_report_counts_match_ledger` | seconds | none | truth of the content |
 | Checkpoint custodian | see "Custody" above | | | |
-| Action-log reconciliation | see "Scripted governed refunds" above, and `python -m pytest tests/test_governed_refunds.py` (about 13 min) | | root for some tests; they are skipped without it | what the `test_known_limit_*` tests pin |
+| Action-log reconciliation | see "Scripted governed refunds" above, and `.venv/bin/python -m pytest tests/test_governed_refunds.py` (about 13 min) | | root for some tests; they are skipped without it | what the `test_known_limit_*` tests pin |
 
 ### Stated in the README without a script
 
