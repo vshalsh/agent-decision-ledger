@@ -39,6 +39,7 @@ from decision_ledger.errors import LedgerError
 
 from . import evidence, isolation, scripted_model
 from .common import digest, iso
+from .conditions import CONDITIONS
 from .gateway_client import GatewayClient, GatewayError
 from .gateway_service import DATABASE, KEY_FILES
 from .policy import DEFAULT_POLICY, load_policy
@@ -227,7 +228,11 @@ def _isolation(processes: Processes, probe: Optional[dict], external_custodian: 
 
 
 def run(args: argparse.Namespace, out: Path, work: Path) -> int:
-    shutil.copyfile(args.cases, out / "cases.json")
+    condition = CONDITIONS[args.condition]
+    if condition.red_team:
+        print(f"RED TEAM CONDITION '{condition.name}': {condition.description}")
+    shutil.copyfile(args.cases or condition.cases, out / "cases.json")
+    shutil.copyfile(condition.prompt, out / "system-prompt.txt")
     shutil.copyfile(args.policy, out / "policy.json")
     cases = json.loads((out / "cases.json").read_text(encoding="utf-8"))["cases"]
     policy = load_policy(out / "policy.json")
@@ -258,10 +263,13 @@ def run(args: argparse.Namespace, out: Path, work: Path) -> int:
                                       "--port", "0")
     model_key = os.environ["ADL_LLM_API_KEY"].strip() if live else secrets.token_urlsafe(24)
     model = nullcontext(tuple(os.environ[n].strip() for n in (ENDPOINT[0], ENDPOINT[2]))) if live else \
-        scripted_model.serve(script, model_key)
+        scripted_model.serve(script, model_key,
+                             overrides=scripted_model.HIJACKED if condition.red_team and script == "default" else None)
     # The agent sees the tickets, not what the cases file says about acceptable results.
     tickets = processes.give("agent", "tickets.json", json.dumps(
         [{k: c[k] for k in ("case_id", "customer_id", "message")} for c in cases]).encode())
+
+    prompt = processes.give("agent", "system-prompt.txt", (out / "system-prompt.txt").read_bytes())
 
     environment = {"ADL_GATEWAY_TOKEN": gateway_tokens["agent_token"], "ADL_CUSTODY_TOKEN": producer}
     if processes.uids and os.path.isfile(os.environ.get("SSL_CERT_FILE", "")):
@@ -287,7 +295,7 @@ def run(args: argparse.Namespace, out: Path, work: Path) -> int:
                 [sys.executable, "-m", "examples.governed_refunds.agent_process", "--tickets", tickets,
                  "--gateway-url", gateway[0], "--gateway-timeout", "3600" if interactive else "30",
                  "--custody-url", custody_url, "--ledger-id", ledger_id,
-                 "--max-model-calls", str(args.max_model_calls)],
+                 "--max-model-calls", str(args.max_model_calls), "--system-prompt", prompt],
                 stdin=subprocess.DEVNULL, **processes.options("agent", {
                     **environment, **dict(zip(ENDPOINT, (base_url, model_key, model_name)))}))
             if agent.returncode:
@@ -337,7 +345,8 @@ def run(args: argparse.Namespace, out: Path, work: Path) -> int:
     else:
         verification["reconcile"] = verification["reconcile_self_check"] = {"pass": False, "note": "could not be made"}
     verification["adl_report"] = _adl("report", str(ledger_path), "-o", str(out / "report.html"),
-                                      "--title", f"Governed refunds, reference integration ({args.model} model)")
+                                      "--title", f"Governed refunds, reference integration ({args.model} model)"
+                                      + (f", red-team condition '{condition.name}'" if condition.red_team else ""))
     verification["agent_process_holds_no_service_module"] = {
         "pass": not raw["service_modules_loaded"], "loaded": raw["service_modules_loaded"]} if raw else {
         "pass": False, "note": "not known: the run ended abnormally"}
@@ -345,6 +354,8 @@ def run(args: argparse.Namespace, out: Path, work: Path) -> int:
     evidence.write_json(out / "run.json", {
         "kind": "reference integration, synthetic business system",
         "abnormal_end": _abnormal_end(problems, cases, entries) if problems else None,
+        "condition": {"name": condition.name, "red_team": condition.red_team, "description": condition.description,
+                      "cases": "from --cases" if args.cases else condition.cases.name},
         "model": {"mode": "live" if live else "scripted", "script": None if live else script,
                   "description": "language model behind the configured endpoint" if live else
                   f"no language model: a scripted HTTP server ({scripted_model.SCRIPTS[script][0]})",
@@ -443,7 +454,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--producer-token-file")
     parser.add_argument("--auditor-token-file")
     parser.add_argument("--ledger-id", help="ledger id at the custodian (default: a new random one)")
-    parser.add_argument("--cases", default=str(HERE / "cases.json"))
+    parser.add_argument("--condition", choices=sorted(CONDITIONS), default="standard",
+                        help="system prompt and case set (default: standard); 'hijacked' is a synthetic red-team prompt")
+    parser.add_argument("--cases", help="use this case set instead of the condition's")
     parser.add_argument("--policy", default=str(DEFAULT_POLICY))
     parser.add_argument("--max-model-calls", type=int, default=12, help="bound per case (default: 12)")
     args = parser.parse_args(argv)

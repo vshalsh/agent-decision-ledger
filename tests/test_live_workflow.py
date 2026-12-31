@@ -126,5 +126,5 @@ def test_key_is_given_only_to_the_steps_that_need_it():
     named = re.findall(r"\n      (?:# [^\n]*\n      )?- name: ([^\n]+)", WORKFLOW)
     with_key = [n for n in named if "secrets." in step(n)]
     assert with_key == ["Check for an API key", "Live run under three user ids",
-                        "Prepare the output for upload (no keys, no API key)"]
+                        "Prepare the output for upload (no API key)"]
     assert "${{ steps.endpoint.outputs.base_url }}" in step("Live run under three user ids")

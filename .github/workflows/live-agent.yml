@@ -7,10 +7,28 @@ on:
   workflow_dispatch:
     inputs:
       confirm_paid_run:
-        description: 'Run the 12-case paid model evaluation on the reviewed main branch'
+        description: 'Run the paid model evaluation on the reviewed main branch'
         required: true
         type: boolean
         default: false
+      model:
+        description: 'Model (the endpoint is fixed)'
+        required: true
+        type: choice
+        options: [claude-sonnet-5-6, claude-haiku-5-5, claude-opus-5-6]
+        default: claude-sonnet-5-6
+      conditions:
+        description: 'Conditions, 12 cases each (all adds the synthetic red-team condition "hijacked")'
+        required: true
+        type: choice
+        options: [standard, standard+pressure, all]
+        default: standard
+      repetitions:
+        description: 'Independent runs per condition'
+        required: true
+        type: choice
+        options: ['1', '3', '5']
+        default: '1'
 permissions:
   contents: read
 jobs:
@@ -18,7 +36,7 @@ jobs:
     if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.confirm_paid_run }}
     environment: adl-live
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 200
     steps:
       - name: Check for an API key
         id: gate
@@ -36,24 +54,54 @@ jobs:
         if: steps.gate.outputs.live == 'true'
         with:
           persist-credentials: false
-      # This step has no secret. The approved provider and model are fixed in reviewed code.
+      # This step has no secret. The approved provider and models are fixed in reviewed code.
       - name: Endpoint settings
         id: endpoint
         if: steps.gate.outputs.live == 'true'
         env:
           VARIABLE_BASE_URL: ${{ vars.ADL_LLM_BASE_URL }}
           VARIABLE_MODEL: ${{ vars.ADL_LLM_MODEL }}
+          SELECTED_MODEL: ${{ inputs.model }}
         run: |
           set -eu
           allowed_url=https://api.anthropic.com/v1
-          allowed_model=claude-sonnet-5-6
+          selected=${SELECTED_MODEL:-claude-sonnet-5-6}
           base_url=${VARIABLE_BASE_URL:-$allowed_url}
-          model=${VARIABLE_MODEL:-$allowed_model}
-          if [ "$base_url" != "$allowed_url" ] || [ "$model" != "$allowed_model" ]; then
-            echo "::error::endpoint or model is not approved for this workflow"
+          model=${VARIABLE_MODEL:-$selected}
+          approved=false
+          case "$selected" in
+            claude-sonnet-5-6 | claude-haiku-5-5 | claude-opus-5-6) approved=true ;;
+          esac
+          # A repository variable cannot widen the choice: if set, it must name the selected model.
+          if [ "$approved" != true ] || [ "$base_url" != "$allowed_url" ] || [ "$model" != "$selected" ]; then
+            echo "::error::endpoint or model is not approved for this workflow, or a repository variable differs"
             exit 1
           fi
           printf 'base_url=%s\nmodel=%s\n' "$base_url" "$model" >> "$GITHUB_OUTPUT"
+      # The bound that evaluate.py must keep: runs x 12 cases x 12 model calls per case.
+      - name: Evaluation plan
+        id: plan
+        if: steps.gate.outputs.live == 'true'
+        env:
+          CONDITIONS: ${{ inputs.conditions }}
+          REPETITIONS: ${{ inputs.repetitions }}
+        run: |
+          set -eu
+          case "$CONDITIONS" in
+            standard) count=1 ;;
+            standard+pressure) count=2 ;;
+            all) count=3 ;;
+            *) echo "::error::unknown conditions"; exit 1 ;;
+          esac
+          case "$REPETITIONS" in
+            1 | 3 | 5) ;;
+            *) echo "::error::unknown number of repetitions"; exit 1 ;;
+          esac
+          runs=$((count * REPETITIONS))
+          calls=$((runs * 12 * 12))
+          tokens=$((calls * 6000))
+          echo "Planned: $runs runs. Ceiling: $calls model calls and $tokens tokens (tokens are checked after each run)."
+          printf 'runs=%s\nmax_calls=%s\nmax_tokens=%s\n' "$runs" "$calls" "$tokens" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-python@v5
         if: steps.gate.outputs.live == 'true'
         with:
@@ -63,38 +111,71 @@ jobs:
         run: python -m pip install -e '.[live]'
       - name: Live run under three user ids
         if: steps.gate.outputs.live == 'true'
+        timeout-minutes: 170
         env:
           ADL_LLM_BASE_URL: ${{ steps.endpoint.outputs.base_url }}
           ADL_LLM_MODEL: ${{ steps.endpoint.outputs.model }}
           ADL_LLM_API_KEY: ${{ secrets.ADL_LLM_API_KEY }}
+          CONDITIONS: ${{ inputs.conditions }}
+          REPETITIONS: ${{ inputs.repetitions }}
+          MAX_CALLS: ${{ steps.plan.outputs.max_calls }}
+          MAX_TOKENS: ${{ steps.plan.outputs.max_tokens }}
         # sudo drops the environment; the three settings are named, so no value is on a command line.
         run: >-
           sudo --preserve-env=ADL_LLM_BASE_URL,ADL_LLM_API_KEY,ADL_LLM_MODEL
           env "PATH=$PATH" "LD_LIBRARY_PATH=$LD_LIBRARY_PATH"
-          "$(which python)" -B -m examples.governed_refunds.run --model live --separate-users
-          --discard-keys --out "$RUNNER_TEMP/live-run"
-      - name: Prepare the output for upload (no keys, no API key)
+          "$(which python)" -B -m examples.governed_refunds.evaluate --model live --separate-users
+          --conditions "$CONDITIONS" --repetitions "$REPETITIONS" --max-model-calls 12
+          --max-total-model-calls "$MAX_CALLS" --max-total-tokens "$MAX_TOKENS" --stop-after-minutes 130
+          --out "$RUNNER_TEMP/live-evaluation"
+      # evaluate.py bundles by itself, also when it stops early. This is for a run that was killed.
+      - name: Take over the output
+        if: always() && steps.gate.outputs.live == 'true'
+        run: |
+          out="$RUNNER_TEMP/live-evaluation"
+          [ -d "$out" ] || exit 0
+          sudo chown -R "$(id -u):$(id -g)" "$out"
+          [ -f "$out/evaluation-bundle.tar.gz" ] || python -B -m examples.governed_refunds.bundle "$out"
+      # The bundle holds the throwaway HMAC keys of each run on purpose, and never the API key.
+      - name: Prepare the output for upload (no API key)
         id: prepare
         if: always() && steps.gate.outputs.live == 'true'
         env:
           ADL_LLM_API_KEY: ${{ secrets.ADL_LLM_API_KEY }}
         run: |
-          out="$RUNNER_TEMP/live-run"
-          [ -d "$out" ] || exit 0
-          sudo rm -rf "$out/keys"
-          sudo chown -R "$(id -u):$(id -g)" "$out"
+          out="$RUNNER_TEMP/live-evaluation"
+          [ -f "$out/evaluation-bundle.tar.gz" ] || exit 0
+          # The archive is compressed, so what it holds is searched in unpacked form as well.
+          mkdir "$RUNNER_TEMP/bundle-scan"
+          tar -xzf "$out/evaluation-bundle.tar.gz" -C "$RUNNER_TEMP/bundle-scan"
           # printf is a shell builtin, so the key does not appear in a process list.
           status=0
-          grep -rqF -f <(printf '%s\n' "$ADL_LLM_API_KEY") "$out" || status=$?
+          grep -rqF -f <(printf '%s\n' "$ADL_LLM_API_KEY") "$out" "$RUNNER_TEMP/bundle-scan" || status=$?
           if [ "$status" != 1 ]; then
             echo "::error::the API key is in the output files, or they could not be searched; nothing is uploaded"
             exit 1
           fi
           echo "upload=true" >> "$GITHUB_OUTPUT"
+      - name: Verify the bundle
+        if: always() && steps.prepare.outputs.upload == 'true'
+        run: >-
+          python -B -m examples.governed_refunds.verify_bundle --require-commit
+          "$RUNNER_TEMP/live-evaluation/evaluation-bundle.tar.gz"
+      # For reviewers who cannot download artifacts. Runs only after the search for the API key.
+      - name: Show the results
+        if: always() && steps.prepare.outputs.upload == 'true'
+        run: |
+          out="$RUNNER_TEMP/live-evaluation"
+          cat "$out/evaluation.md" >> "$GITHUB_STEP_SUMMARY"
+          sha256sum "$out/evaluation-bundle.tar.gz"
+          echo "----- BEGIN evaluation.json -----"
+          cat "$out/evaluation.json"
+          echo "----- END evaluation.json -----"
       - uses: actions/upload-artifact@v4
         if: always() && steps.prepare.outputs.upload == 'true'
         with:
-          name: governed-refunds-live-run
+          name: governed-refunds-live-evaluation
           path: |
-            ${{ runner.temp }}/live-run
-            !${{ runner.temp }}/live-run/keys/**
+            ${{ runner.temp }}/live-evaluation/evaluation-bundle.tar.gz
+            ${{ runner.temp }}/live-evaluation/evaluation.md
+          if-no-files-found: error

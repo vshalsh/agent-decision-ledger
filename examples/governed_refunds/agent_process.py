@@ -37,6 +37,7 @@ def main() -> int:
     parser.add_argument("--custody-url", required=True)
     parser.add_argument("--ledger-id", required=True)
     parser.add_argument("--max-model-calls", type=int, default=12)
+    parser.add_argument("--system-prompt", type=Path, help="file with the system prompt (default: prompts/standard.txt)")
     args = parser.parse_args()
     # The endpoint is configured by ADL_LLM_* alone, and nothing is sent to a tracing service.
     for name in [n for n in os.environ if n.startswith("OPENAI_")]:
@@ -47,12 +48,14 @@ def main() -> int:
                       ("ADL_LLM_API_KEY", "ADL_GATEWAY_TOKEN", "ADL_CUSTODY_TOKEN"))
     try:
         tickets = json.loads(Path(args.tickets).read_text(encoding="utf-8"))
+        prompt = args.system_prompt.read_text(encoding="utf-8") if args.system_prompt else SYSTEM_PROMPT
         runtime = AgentRuntime(
             "ledger.jsonl",
             gateway=GatewayClient(args.gateway_url, os.environ.pop("ADL_GATEWAY_TOKEN"), args.gateway_timeout),
             custody=CustodyClient(args.custody_url, os.environ.pop("ADL_CUSTODY_TOKEN")), ledger_id=args.ledger_id,
             redact=redact)
-        agent = RefundAgent(runtime, Endpoint.from_environment(), redact=redact, max_model_calls=args.max_model_calls)
+        agent = RefundAgent(runtime, Endpoint.from_environment(), redact=redact, max_model_calls=args.max_model_calls,
+                            system_prompt=prompt)
         results = []
         for ticket in tickets:
             result = agent.run_case(ticket)
@@ -64,7 +67,7 @@ def main() -> int:
         runtime.close()
         Path("results.json").write_text(json.dumps({
             "cases": results, "uid": os.getuid(), "service_modules_loaded": loaded_service_modules(),
-            "system_prompt_sha256": digest(SYSTEM_PROMPT)}), encoding="utf-8")
+            "system_prompt_sha256": digest(prompt)}), encoding="utf-8")
     except (OSError, ValueError, KeyError, RuntimeError, GatewayError, LedgerError) as exc:
         print(f"ERROR agent process: {type(exc).__name__}: {redact.text(str(exc))}", file=sys.stderr)
         return 2
