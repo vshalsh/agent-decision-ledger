@@ -96,7 +96,11 @@ def verify(data: bytes, *, sha256: Optional[str] = None, require_commit: bool = 
         return results
     shipped = files.pop(MANIFEST, b"")
     missing = [name for name in TOP_LEVEL if name not in files]
-    if not check(shipped == manifest(files), f"manifest: {len(files)} files, all listed, all hashes equal") \
+    differing = {line[66:] for line in {*shipped.decode("utf-8", "replace").splitlines()}
+                 ^ {*manifest(files).decode("utf-8").splitlines()}}
+    if not check(shipped == manifest(files), f"manifest: {len(files)} files, all listed, all hashes equal"
+                 if shipped == manifest(files) else
+                 f"manifest: absent, or it does not match the files: {', '.join(sorted(differing)[:5])}") \
             or not check(not missing, "archive has the plan, the record of the runs and the results"
                          + (f"; missing: {', '.join(missing)}" if missing else "")):
         return results
@@ -116,7 +120,8 @@ def verify(data: bytes, *, sha256: Optional[str] = None, require_commit: bool = 
         if run["error"]:
             check(False, f"{run['run']}: cannot be checked: {run['error']}")
             continue
-        check(run["chain_verified"], f"{run['run']}: chain verified, {run['ledger_entries']} entries")
+        check(run["chain_verified"], f"{run['run']}: chain {'verified' if run['chain_verified'] else 'BROKEN after'}, "
+              f"{run['ledger_entries']} entries")
         check(run["reconciled"], f"{run['run']}: reconcile, {run['records_checked']} records, "
               f"{run['mismatches']} mismatches")
         for problem in run.get("evidence_problems", []):

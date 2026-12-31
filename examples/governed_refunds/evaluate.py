@@ -216,7 +216,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     overall = doc["overall"]
     print(f"\n=== evaluation, {mode} model ===\n"
-          f"{'PASS' if doc['checks_hold'] else 'FAIL'} {overall['runs_reconciled']}/{overall['runs_made']} runs "
+          f"{'PASS' if doc['checks_hold'] else 'FAIL' if overall['runs_made'] else 'NO RUN WAS MADE:'} {overall['runs_reconciled']}/{overall['runs_made']} runs "
           f"reconcile, {overall['records_checked']} records, {overall['mismatches']} mismatches, "
           f"{sum(overall['invariant_violations'].values())} invariant violations, "
           f"{overall['totals']['gateway_refusals']} gateway refusals, "
