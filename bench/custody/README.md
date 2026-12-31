@@ -25,6 +25,12 @@ Each exits non-zero if a check it makes fails (`latency.py` makes no timing chec
 | `latency.py` | Full verification, `commit_file` and a bare commit POST by ledger and delta size |
 | `container_check.py` | Commit, verify and replay against a custodian elsewhere; CI runs it against the image from `Dockerfile` |
 
+Two further files are test logs rather than script output:
+`results/pytest_test_custody.txt` (`python -m pytest tests/test_custody.py -v -rs`, which
+covers restart and journal tampering) and `results/pytest_full_suite.txt` (the last line of
+`python -m pytest -q -rs` under each of CPython 3.10 to 3.13). Both ran as root on Linux at
+commit `83b6ee7`; macOS was not run locally.
+
 ## Reading the fifth mode
 
 In `five_modes.py`, ledger-alteration rows are decided by `CustodyClient.verify_file`.
