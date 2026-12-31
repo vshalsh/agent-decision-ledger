@@ -1,5 +1,6 @@
 ============================= test session starts ==============================
 platform linux -- Python 3.13.18, pytest-9.1.1, pluggy-1.6.0 -- /usr/local/bin/python3
+cachedir: .pytest_cache
 rootdir: /home/claude/agent-decision-ledger
 configfile: pyproject.toml
 plugins: platformdirs-4.13.5, anyio-4.15.1
@@ -96,4 +97,4 @@ tests/test_custody.py::test_refusals_script_reports_every_attempt_refused PASSED
 tests/test_custody.py::test_container_check_script_against_a_local_custodian PASSED [ 98%]
 tests/test_custody.py::test_latency_script_runs_and_reports_every_measurement PASSED [100%]
 
-======================== 90 passed in 80.41s (0:01:20) =========================
+======================== 90 passed in 81.54s (0:01:21) =========================

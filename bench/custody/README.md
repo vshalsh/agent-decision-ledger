@@ -28,8 +28,9 @@ Each exits non-zero if a check it makes fails (`latency.py` makes no timing chec
 Two further files are test logs rather than script output:
 `results/pytest_test_custody.txt` (`python -m pytest tests/test_custody.py -v -rs`, which
 covers restart and journal tampering) and `results/pytest_full_suite.txt` (the last line of
-`python -m pytest -q -rs` under each of CPython 3.10 to 3.13). Both ran as root on Linux at
-commit `83b6ee7`; macOS was not run locally.
+`python -m pytest -q -rs` under each of CPython 3.10 to 3.13). Both ran as root on Linux. The custody log is from commit `d862343`; the per-version
+full-suite lines are from `83b6ee7`, with a CPython 3.13 rerun at `d862343` appended.
+macOS was not run locally; it runs in CI.
 
 ## Reading the fifth mode
 
@@ -51,8 +52,7 @@ commitment at 200, which the custodian does not protect.
 
 Each result file carries its own `environment` block. The committed set was produced on
 2026-12-31 with: Intel Xeon processor at 2.10 GHz, 2 logical CPUs, a KVM virtual machine;
-Ubuntu 24.04.5 LTS, kernel 6.18.44, ext4; CPython 3.13.18; commit `adc2bb4`
-(`decision_ledger/` is identical to `619b66f`).
+Ubuntu 24.04.5 LTS, kernel 6.18.44, ext4; CPython 3.13.18; commit `d862343`.
 
 Latency was measured on this one shared virtual machine over loopback, with one sequential
 client, five repetitions and a warm page cache. It says nothing about network deployments,

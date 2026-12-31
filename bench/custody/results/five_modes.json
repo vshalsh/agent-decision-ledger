@@ -5,8 +5,8 @@
     "logical_cpus": 2,
     "os": "Ubuntu 24.04.5 LTS; Linux-6.18.44-fc-v5796-x86_64-with-glibc2.39",
     "python": "3.13.18",
-    "commit": "adc2bb4f40e535c7dda84c123849542a5d0a081e",
-    "decision_ledger_tree": "18c6f135b5238d85d0d380b6db7d449718669fa6",
+    "commit": "d8623438daead4223ce3e7857ea04caf3da199fc",
+    "decision_ledger_tree": "9e6e9e67ffa8cfa734d72bb10b05159c097b0302",
     "decision_ledger_modified": false,
     "bench_or_tests_modified": false
   },
