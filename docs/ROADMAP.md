@@ -25,6 +25,9 @@ intentionally narrow. Keep the event format interoperable and the core standard-
 - [ ] Publish checkpoints periodically to a separately administered append-only store;
       protect latest-checkpoint references against rollback. Checkpoint issuance should verify
       the previous known commitment and refuse gaps.
+      *Partly implemented (`docs/CUSTODY.md`): a custodian process refuses gaps, forks and stale
+      bases and answers which checkpoint is the latest. Still open: periodic publication, a store
+      under separate administration, and rollback protection for the custodian's own journal.*
 - [ ] Implement classification, allowlist/redaction and retention controls before hashing;
       document privacy and deletion policies.
 

@@ -1,0 +1,7 @@
+# python -m pytest -q -rs (whole suite, root on Linux), commit 83b6ee7
+Python 3.10.20: 208 passed, 3 subtests passed in 113.74s (0:01:53)
+Python 3.11.18: 208 passed, 3 subtests passed in 110.21s (0:01:50)
+Python 3.12.3: 208 passed, 3 subtests passed in 113.66s (0:01:53)
+Python 3.13.18: 208 passed, 3 subtests passed in 113.53s (0:01:53)
+# rerun at commit d862343 (CPython 3.13.18 only; 3.10-3.13 on Linux and macOS ran in CI run 52905736450)
+Python 3.13.18: 210 passed, 3 subtests passed in 112.23s (0:01:52)

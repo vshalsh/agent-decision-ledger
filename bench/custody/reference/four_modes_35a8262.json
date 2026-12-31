@@ -1,0 +1,259 @@
+{
+  "source_revision": "35a8262baa4202674d0a790cd705853302dd8de1",
+  "checkpoint_entries": 200,
+  "older_checkpoint_entries": 150,
+  "original_entries": 264,
+  "checkpoint_head": "cc38f09e5da48665d4164dc03f66c77e642c72a573b8f45f4545f903d42dd7fc",
+  "original_head": "14d61bd13f4b0b416d11d0c2ea5ee1101165fcc1204387bb6388c494c0210282",
+  "python": "3.12.16",
+  "all_expected_matched": 13,
+  "results": [
+    {
+      "scenario": "original_200",
+      "records": 200,
+      "chain_only": {
+        "accept": true,
+        "status": "verified"
+      },
+      "fixed_head": {
+        "accept": true,
+        "status": "verified"
+      },
+      "protected_unsigned_prefix": {
+        "accept": true
+      },
+      "hmac_prefix": {
+        "accept": true,
+        "status": "verified"
+      }
+    },
+    {
+      "scenario": "valid_extension_264",
+      "records": 264,
+      "chain_only": {
+        "accept": true,
+        "status": "verified"
+      },
+      "fixed_head": {
+        "accept": false,
+        "status": "expectation_failed"
+      },
+      "protected_unsigned_prefix": {
+        "accept": true
+      },
+      "hmac_prefix": {
+        "accept": true,
+        "status": "verified"
+      }
+    },
+    {
+      "scenario": "truncate_199",
+      "records": 199,
+      "chain_only": {
+        "accept": true,
+        "status": "verified"
+      },
+      "fixed_head": {
+        "accept": false,
+        "status": "expectation_failed"
+      },
+      "protected_unsigned_prefix": {
+        "accept": false
+      },
+      "hmac_prefix": {
+        "accept": false,
+        "status": "expectation_failed"
+      }
+    },
+    {
+      "scenario": "truncate_250",
+      "records": 250,
+      "chain_only": {
+        "accept": true,
+        "status": "verified"
+      },
+      "fixed_head": {
+        "accept": false,
+        "status": "expectation_failed"
+      },
+      "protected_unsigned_prefix": {
+        "accept": true
+      },
+      "hmac_prefix": {
+        "accept": true,
+        "status": "verified"
+      }
+    },
+    {
+      "scenario": "corrupt_entry_100",
+      "records": 264,
+      "chain_only": {
+        "accept": false,
+        "status": "tampered"
+      },
+      "fixed_head": {
+        "accept": false,
+        "status": "tampered"
+      },
+      "protected_unsigned_prefix": {
+        "accept": false
+      },
+      "hmac_prefix": {
+        "accept": false,
+        "status": "tampered"
+      }
+    },
+    {
+      "scenario": "rewrite_from_100",
+      "records": 264,
+      "chain_only": {
+        "accept": true,
+        "status": "verified"
+      },
+      "fixed_head": {
+        "accept": false,
+        "status": "expectation_failed"
+      },
+      "protected_unsigned_prefix": {
+        "accept": false
+      },
+      "hmac_prefix": {
+        "accept": false,
+        "status": "expectation_failed"
+      }
+    },
+    {
+      "scenario": "rewrite_from_220",
+      "records": 264,
+      "chain_only": {
+        "accept": true,
+        "status": "verified"
+      },
+      "fixed_head": {
+        "accept": false,
+        "status": "expectation_failed"
+      },
+      "protected_unsigned_prefix": {
+        "accept": true
+      },
+      "hmac_prefix": {
+        "accept": true,
+        "status": "verified"
+      }
+    },
+    {
+      "scenario": "alter_checkpoint_count",
+      "records": 264,
+      "chain_only": {
+        "accept": true,
+        "status": "verified"
+      },
+      "fixed_head": {
+        "accept": false,
+        "status": "expectation_failed"
+      },
+      "protected_unsigned_prefix": {
+        "accept": true
+      },
+      "hmac_prefix": {
+        "accept": false,
+        "status": "checkpoint_invalid"
+      }
+    },
+    {
+      "scenario": "wrong_key",
+      "records": 264,
+      "chain_only": {
+        "accept": true,
+        "status": "verified"
+      },
+      "fixed_head": {
+        "accept": false,
+        "status": "expectation_failed"
+      },
+      "protected_unsigned_prefix": {
+        "accept": true
+      },
+      "hmac_prefix": {
+        "accept": false,
+        "status": "checkpoint_invalid"
+      }
+    },
+    {
+      "scenario": "wrong_expected_id",
+      "records": 264,
+      "chain_only": {
+        "accept": true,
+        "status": "verified"
+      },
+      "fixed_head": {
+        "accept": false,
+        "status": "expectation_failed"
+      },
+      "protected_unsigned_prefix": {
+        "accept": false
+      },
+      "hmac_prefix": {
+        "accept": false,
+        "status": "checkpoint_invalid"
+      }
+    },
+    {
+      "scenario": "rewritten_history_forged_head",
+      "records": 264,
+      "chain_only": {
+        "accept": true,
+        "status": "verified"
+      },
+      "fixed_head": {
+        "accept": false,
+        "status": "expectation_failed"
+      },
+      "protected_unsigned_prefix": {
+        "accept": false
+      },
+      "hmac_prefix": {
+        "accept": false,
+        "status": "checkpoint_invalid"
+      }
+    },
+    {
+      "scenario": "truncate_150_replay_old_checkpoint",
+      "records": 150,
+      "chain_only": {
+        "accept": true,
+        "status": "verified"
+      },
+      "fixed_head": {
+        "accept": false,
+        "status": "expectation_failed"
+      },
+      "protected_unsigned_prefix": {
+        "accept": false
+      },
+      "hmac_prefix": {
+        "accept": true,
+        "status": "verified"
+      }
+    },
+    {
+      "scenario": "truncate_150_latest_checkpoint",
+      "records": 150,
+      "chain_only": {
+        "accept": true,
+        "status": "verified"
+      },
+      "fixed_head": {
+        "accept": false,
+        "status": "expectation_failed"
+      },
+      "protected_unsigned_prefix": {
+        "accept": false
+      },
+      "hmac_prefix": {
+        "accept": false,
+        "status": "expectation_failed"
+      }
+    }
+  ]
+}

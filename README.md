@@ -8,7 +8,7 @@ grounding citations (what the agent relied on). You can check the ledger offline
 if a single byte has been changed, `adl verify` tells you which entry is broken and why.
 `adl report` turns the ledger into a self-contained HTML audit timeline.
 
-- Pure Python standard library. No dependencies, no network calls, no LLM calls.
+- Pure Python standard library. No dependencies and no LLM calls. The only network use is the optional `adl custody` service and its client.
 - Python 3.10+ on POSIX (Linux, macOS). Appends are protected by an `fcntl` file lock.
 
 ## Why
@@ -69,9 +69,19 @@ adl checkpoint LEDGER --ledger-id ID --key-file FILE -o NEW_CHECKPOINT
                                            authenticate the verified head and count
 adl report LEDGER -o REPORT.html [--title]  write a self-contained HTML audit report
 adl stats  LEDGER [--format text|json]     counts by kind and actor, time span, chain status
+adl custody init STATE_DIR                 create a checkpoint custodian's state and tokens
+adl custody serve STATE_DIR [--host HOST] [--port PORT] [--tls-cert FILE --tls-key FILE]
+                                           run the custodian as a separate process
+adl custody commit LEDGER --ledger-id ID --url URL [--token-file FILE]
+                                           send records the custodian does not have yet
+adl custody verify LEDGER --ledger-id ID --url URL [--token-file FILE] [--format text|json]
+                                           check a ledger against the latest commitment
+adl custody status --ledger-id ID --url URL [--token-file FILE]
+                                           show the latest commitment
 ```
 
-Exit codes are the same for all four commands. `0` means the chain verified (and, for
+The `adl custody` commands and their exit codes are described in
+[docs/CUSTODY.md](docs/CUSTODY.md). For the other four, exit codes are the same. `0` means the chain verified (and, for
 `verify`, every supplied expectation was met). `1` means the chain is
 broken or an expectation failed. `2` means a usage or I/O error, such as a missing file or a
 directory passed instead of a file. `stats` and `report` therefore also exit `1` on a broken
@@ -248,7 +258,9 @@ or breaks the JSON entirely.
 ## Grounding & traceability
 
 The tool contains no AI, but it is used to vouch for AI-produced output, so its claims are
-checked by two deterministic verifiers. Neither involves sampling or judgment.
+checked by three deterministic verifiers: two that need only the ledger file, and a third, the
+[checkpoint custodian](#the-checkpoint-custodian-freshness), that also checks it against
+history committed elsewhere. None involves sampling or judgment.
 
 **1. Chain-recompute verifier.** `adl verify` (or `verify_file`) recomputes every hash
 from the raw ledger bytes.
@@ -296,7 +308,7 @@ trusted." The broken entry has a red `CHAIN BROKEN` badge, and every later entry
 
 **Scope of the guarantee.** A hash chain is *tamper-evident*, not tamper-proof. Someone who
 can rewrite the whole file can also recompute every hash after the point they changed.
-ADL can now create authenticated HMAC checkpoints. Independent storage and key custody are still deployment responsibilities. See the patterns below.
+ADL can create authenticated HMAC checkpoints, and the optional custodian (`docs/CUSTODY.md`) keeps the key and the latest commitment outside the agent's write boundary. Running that custodian under separate administration, and protecting its own storage, remain deployment responsibilities. See the patterns below.
 
 ### Detecting truncation
 
@@ -369,6 +381,53 @@ rollback or deletion, protect the key in a separate trust domain, and bind the e
 ledger identity outside the agent. ADL does not automatically publish checkpoints to
 external storage and cannot detect omitted or false events at ingestion. An empty checkpoint
 does not attest any events. The JSONL event format and golden hash vectors are unchanged.
+
+### The checkpoint custodian: freshness
+
+An authenticated checkpoint shows that a prefix was once committed, not that it is the latest
+one. The checkpoint custodian is a separate process that owns the key, remembers the latest
+commitment for each ledger and accepts only records that extend it. Setup, threat model and
+limits are in [docs/CUSTODY.md](docs/CUSTODY.md).
+
+**What it vouches for.** Once it has accepted records 1..n of a ledger id, a ledger that no
+longer holds exactly those records as its prefix fails verification, later commits cannot
+replace them, and an older authentic checkpoint is reported as not fresh. It does not vouch
+that a record is true, that nothing was left out, or for records not yet committed. All of
+this assumes the agent cannot act as the custodian's OS user and that the verifier reaches
+the real custodian.
+
+**The verifier** is deterministic code in `decision_ledger/custody.py`:
+`Custodian.commit` and `check_continuity` decide what is accepted,
+`CustodyClient.verify_file` compares a local ledger with the latest commitment, and
+`Custodian.check_checkpoint` answers whether a checkpoint is authentic and fresh.
+
+- *Threshold: 100%.* Every commit attempt that does not extend the latest commitment
+  (rollback and regrowth, fork, gap, stale base, rewrite) must be refused with the journal
+  bytes and latest commitment unchanged.
+- *Threshold: the replay must be rejected.* A ledger cut to 150 entries and offered with the
+  checkpoint issued at 150, after 200 were committed, must not be accepted.
+
+**Evidence.** The tests are in `tests/test_custody.py`. The scripts and their raw output are
+in [bench/custody/](bench/custody/README.md): the 13 checkpoint scenarios in five modes, the
+refused commits, the two-user privilege separation run, the `kill -9` trials and the latency
+measurements.
+
+**What a user sees on failure** (exit code 1). From `adl custody verify`:
+
+```
+FAIL behind_commitment <path>: ledger has 150 entries but 264 were committed (rolled back or truncated)
+```
+
+The other reasons are `prefix_mismatch`, `chain_broken` and `unknown_ledger`. From
+`adl custody commit` on a diverged ledger:
+
+```
+FAIL <path> has 150 records but the custodian has committed 264: the local ledger has diverged from committed history; nothing was sent
+```
+
+A commit the custodian itself turns down prints `FAIL custodian refused the request (...)`
+with `409 stale_base` or `422 continuity`. A custodian whose journal does not verify does not
+start, and names the line.
 
 ### Security and performance notes
 

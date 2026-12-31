@@ -1,0 +1,258 @@
+{
+  "experiment": "refusals",
+  "environment": {
+    "cpu": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+    "logical_cpus": 2,
+    "os": "Ubuntu 24.04.5 LTS; Linux-6.18.44-fc-v5796-x86_64-with-glibc2.39",
+    "python": "3.13.18",
+    "commit": "d8623438daead4223ce3e7857ea04caf3da199fc",
+    "decision_ledger_tree": "9e6e9e67ffa8cfa734d72bb10b05159c097b0302",
+    "decision_ledger_modified": false,
+    "bench_or_tests_modified": false
+  },
+  "committed_entries": [
+    150,
+    200
+  ],
+  "attempts": 15,
+  "refused_with_state_unchanged": 15,
+  "not_refused_as_expected": [],
+  "latest_unchanged_at_end": true,
+  "results": [
+    {
+      "attempt": "rollback_then_regrow",
+      "via": "CustodyClient.commit_file",
+      "expected": {
+        "client_error": "CustodyDivergedError",
+        "reason": "prefix_mismatch"
+      },
+      "observed": {
+        "client_error": "CustodyDivergedError",
+        "reason": "prefix_mismatch"
+      },
+      "journal_unchanged": true,
+      "latest_unchanged": true,
+      "refused_as_expected": true
+    },
+    {
+      "attempt": "rollback_then_regrow_from_old_base",
+      "via": "raw POST",
+      "expected": {
+        "status": 409,
+        "code": "stale_base"
+      },
+      "observed": {
+        "status": 409,
+        "code": "stale_base"
+      },
+      "journal_unchanged": true,
+      "latest_unchanged": true,
+      "refused_as_expected": true
+    },
+    {
+      "attempt": "rollback_then_regrow_claiming_latest_base",
+      "via": "raw POST",
+      "expected": {
+        "status": 422,
+        "code": "continuity",
+        "reason": "hash_mismatch"
+      },
+      "observed": {
+        "status": 422,
+        "code": "continuity",
+        "reason": "hash_mismatch"
+      },
+      "journal_unchanged": true,
+      "latest_unchanged": true,
+      "refused_as_expected": true
+    },
+    {
+      "attempt": "fork",
+      "via": "CustodyClient.commit_file",
+      "expected": {
+        "client_error": "CustodyDivergedError",
+        "reason": "prefix_mismatch"
+      },
+      "observed": {
+        "client_error": "CustodyDivergedError",
+        "reason": "prefix_mismatch"
+      },
+      "journal_unchanged": true,
+      "latest_unchanged": true,
+      "refused_as_expected": true
+    },
+    {
+      "attempt": "fork_from_shared_ancestor",
+      "via": "raw POST",
+      "expected": {
+        "status": 409,
+        "code": "stale_base"
+      },
+      "observed": {
+        "status": 409,
+        "code": "stale_base"
+      },
+      "journal_unchanged": true,
+      "latest_unchanged": true,
+      "refused_as_expected": true
+    },
+    {
+      "attempt": "fork_claiming_latest_base",
+      "via": "raw POST",
+      "expected": {
+        "status": 422,
+        "code": "continuity",
+        "reason": "hash_mismatch"
+      },
+      "observed": {
+        "status": 422,
+        "code": "continuity",
+        "reason": "hash_mismatch"
+      },
+      "journal_unchanged": true,
+      "latest_unchanged": true,
+      "refused_as_expected": true
+    },
+    {
+      "attempt": "gap_first_record_missing",
+      "via": "raw POST",
+      "expected": {
+        "status": 422,
+        "code": "continuity",
+        "reason": "sequence_gap"
+      },
+      "observed": {
+        "status": 422,
+        "code": "continuity",
+        "reason": "sequence_gap"
+      },
+      "journal_unchanged": true,
+      "latest_unchanged": true,
+      "refused_as_expected": true
+    },
+    {
+      "attempt": "gap_middle_record_missing",
+      "via": "raw POST",
+      "expected": {
+        "status": 422,
+        "code": "continuity",
+        "reason": "sequence_gap"
+      },
+      "observed": {
+        "status": 422,
+        "code": "continuity",
+        "reason": "sequence_gap"
+      },
+      "journal_unchanged": true,
+      "latest_unchanged": true,
+      "refused_as_expected": true
+    },
+    {
+      "attempt": "stale_base_earlier_commitment",
+      "via": "raw POST",
+      "expected": {
+        "status": 409,
+        "code": "stale_base"
+      },
+      "observed": {
+        "status": 409,
+        "code": "stale_base"
+      },
+      "journal_unchanged": true,
+      "latest_unchanged": true,
+      "refused_as_expected": true
+    },
+    {
+      "attempt": "stale_base_genesis",
+      "via": "raw POST",
+      "expected": {
+        "status": 409,
+        "code": "stale_base"
+      },
+      "observed": {
+        "status": 409,
+        "code": "stale_base"
+      },
+      "journal_unchanged": true,
+      "latest_unchanged": true,
+      "refused_as_expected": true
+    },
+    {
+      "attempt": "stale_base_right_count_wrong_head",
+      "via": "raw POST",
+      "expected": {
+        "status": 409,
+        "code": "stale_base"
+      },
+      "observed": {
+        "status": 409,
+        "code": "stale_base"
+      },
+      "journal_unchanged": true,
+      "latest_unchanged": true,
+      "refused_as_expected": true
+    },
+    {
+      "attempt": "stale_base_ahead_of_commitment",
+      "via": "raw POST",
+      "expected": {
+        "status": 409,
+        "code": "stale_base"
+      },
+      "observed": {
+        "status": 409,
+        "code": "stale_base"
+      },
+      "journal_unchanged": true,
+      "latest_unchanged": true,
+      "refused_as_expected": true
+    },
+    {
+      "attempt": "rewrite_entry_100_and_rehash",
+      "via": "CustodyClient.commit_file",
+      "expected": {
+        "client_error": "CustodyDivergedError",
+        "reason": "prefix_mismatch"
+      },
+      "observed": {
+        "client_error": "CustodyDivergedError",
+        "reason": "prefix_mismatch"
+      },
+      "journal_unchanged": true,
+      "latest_unchanged": true,
+      "refused_as_expected": true
+    },
+    {
+      "attempt": "rewrite_resubmitted_over_latest_base",
+      "via": "raw POST",
+      "expected": {
+        "status": 422,
+        "code": "continuity",
+        "reason": "sequence_gap"
+      },
+      "observed": {
+        "status": 422,
+        "code": "continuity",
+        "reason": "sequence_gap"
+      },
+      "journal_unchanged": true,
+      "latest_unchanged": true,
+      "refused_as_expected": true
+    },
+    {
+      "attempt": "rewrite_resubmitted_from_99",
+      "via": "raw POST",
+      "expected": {
+        "status": 409,
+        "code": "stale_base"
+      },
+      "observed": {
+        "status": 409,
+        "code": "stale_base"
+      },
+      "journal_unchanged": true,
+      "latest_unchanged": true,
+      "refused_as_expected": true
+    }
+  ]
+}

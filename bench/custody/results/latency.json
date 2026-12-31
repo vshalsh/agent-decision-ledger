@@ -1,0 +1,362 @@
+{
+  "experiment": "latency",
+  "environment": {
+    "cpu": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+    "logical_cpus": 2,
+    "os": "Ubuntu 24.04.5 LTS; Linux-6.18.44-fc-v5796-x86_64-with-glibc2.39",
+    "python": "3.13.18",
+    "commit": "d8623438daead4223ce3e7857ea04caf3da199fc",
+    "decision_ledger_tree": "9e6e9e67ffa8cfa734d72bb10b05159c097b0302",
+    "decision_ledger_modified": false,
+    "bench_or_tests_modified": false,
+    "filesystem": "ext4"
+  },
+  "transport": "loopback HTTP, one connection per request",
+  "fsync": true,
+  "repetitions": 5,
+  "clock": "time.perf_counter",
+  "results": [
+    {
+      "initial_records": 1000,
+      "file_bytes": 277786,
+      "full_verify_local": {
+        "median_ms": 17.545,
+        "min_ms": 17.494,
+        "max_ms": 17.742,
+        "samples_ms": [
+          17.742,
+          17.563,
+          17.542,
+          17.545,
+          17.494
+        ]
+      },
+      "client_verify_file": {
+        "median_ms": 19.421,
+        "min_ms": 19.329,
+        "max_ms": 19.515,
+        "samples_ms": [
+          19.434,
+          19.421,
+          19.515,
+          19.376,
+          19.329
+        ]
+      },
+      "deltas": [
+        {
+          "delta_records": 1,
+          "request_bytes": 422,
+          "client_commit_file": {
+            "median_ms": 3.07,
+            "min_ms": 2.728,
+            "max_ms": 3.425,
+            "samples_ms": [
+              3.07,
+              3.305,
+              3.425,
+              2.728,
+              2.783
+            ]
+          },
+          "direct_post": {
+            "median_ms": 1.486,
+            "min_ms": 1.288,
+            "max_ms": 1.596,
+            "samples_ms": [
+              1.596,
+              1.486,
+              1.555,
+              1.288,
+              1.459
+            ]
+          }
+        },
+        {
+          "delta_records": 10,
+          "request_bytes": 3212,
+          "client_commit_file": {
+            "median_ms": 2.963,
+            "min_ms": 2.475,
+            "max_ms": 3.433,
+            "samples_ms": [
+              3.433,
+              2.475,
+              2.963,
+              2.812,
+              3.201
+            ]
+          },
+          "direct_post": {
+            "median_ms": 1.806,
+            "min_ms": 1.6,
+            "max_ms": 2.579,
+            "samples_ms": [
+              2.579,
+              1.806,
+              1.606,
+              1.932,
+              1.6
+            ]
+          }
+        },
+        {
+          "delta_records": 100,
+          "request_bytes": 31112,
+          "client_commit_file": {
+            "median_ms": 4.751,
+            "min_ms": 4.56,
+            "max_ms": 5.069,
+            "samples_ms": [
+              4.56,
+              4.751,
+              5.069,
+              4.997,
+              4.619
+            ]
+          },
+          "direct_post": {
+            "median_ms": 3.343,
+            "min_ms": 3.187,
+            "max_ms": 3.449,
+            "samples_ms": [
+              3.253,
+              3.187,
+              3.449,
+              3.343,
+              3.372
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "initial_records": 10000,
+      "file_bytes": 2797788,
+      "full_verify_local": {
+        "median_ms": 177.891,
+        "min_ms": 176.105,
+        "max_ms": 180.507,
+        "samples_ms": [
+          178.149,
+          180.507,
+          177.891,
+          177.436,
+          176.105
+        ]
+      },
+      "client_verify_file": {
+        "median_ms": 176.872,
+        "min_ms": 160.869,
+        "max_ms": 177.928,
+        "samples_ms": [
+          177.928,
+          160.869,
+          176.872,
+          176.783,
+          176.89
+        ]
+      },
+      "deltas": [
+        {
+          "delta_records": 1,
+          "request_bytes": 425,
+          "client_commit_file": {
+            "median_ms": 4.187,
+            "min_ms": 4.092,
+            "max_ms": 4.505,
+            "samples_ms": [
+              4.148,
+              4.195,
+              4.505,
+              4.092,
+              4.187
+            ]
+          },
+          "direct_post": {
+            "median_ms": 1.446,
+            "min_ms": 1.247,
+            "max_ms": 1.673,
+            "samples_ms": [
+              1.518,
+              1.446,
+              1.387,
+              1.673,
+              1.247
+            ]
+          }
+        },
+        {
+          "delta_records": 10,
+          "request_bytes": 3233,
+          "client_commit_file": {
+            "median_ms": 4.454,
+            "min_ms": 4.142,
+            "max_ms": 4.786,
+            "samples_ms": [
+              4.452,
+              4.142,
+              4.786,
+              4.454,
+              4.738
+            ]
+          },
+          "direct_post": {
+            "median_ms": 1.63,
+            "min_ms": 1.424,
+            "max_ms": 2.111,
+            "samples_ms": [
+              2.111,
+              1.641,
+              1.562,
+              1.424,
+              1.63
+            ]
+          }
+        },
+        {
+          "delta_records": 100,
+          "request_bytes": 31313,
+          "client_commit_file": {
+            "median_ms": 6.477,
+            "min_ms": 6.203,
+            "max_ms": 6.665,
+            "samples_ms": [
+              6.665,
+              6.54,
+              6.203,
+              6.477,
+              6.276
+            ]
+          },
+          "direct_post": {
+            "median_ms": 3.42,
+            "min_ms": 2.937,
+            "max_ms": 3.584,
+            "samples_ms": [
+              3.584,
+              2.937,
+              3.42,
+              3.521,
+              3.187
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "initial_records": 100000,
+      "file_bytes": 28177790,
+      "full_verify_local": {
+        "median_ms": 1561.534,
+        "min_ms": 1380.458,
+        "max_ms": 1777.233,
+        "samples_ms": [
+          1777.233,
+          1700.412,
+          1380.458,
+          1430.889,
+          1561.534
+        ]
+      },
+      "client_verify_file": {
+        "median_ms": 1753.525,
+        "min_ms": 1739.599,
+        "max_ms": 1766.565,
+        "samples_ms": [
+          1762.527,
+          1746.964,
+          1753.525,
+          1739.599,
+          1766.565
+        ]
+      },
+      "deltas": [
+        {
+          "delta_records": 1,
+          "request_bytes": 428,
+          "client_commit_file": {
+            "median_ms": 18.631,
+            "min_ms": 17.856,
+            "max_ms": 20.905,
+            "samples_ms": [
+              18.954,
+              20.905,
+              18.631,
+              18.447,
+              17.856
+            ]
+          },
+          "direct_post": {
+            "median_ms": 1.448,
+            "min_ms": 1.213,
+            "max_ms": 1.758,
+            "samples_ms": [
+              1.571,
+              1.213,
+              1.448,
+              1.34,
+              1.758
+            ]
+          }
+        },
+        {
+          "delta_records": 10,
+          "request_bytes": 3254,
+          "client_commit_file": {
+            "median_ms": 19.116,
+            "min_ms": 18.6,
+            "max_ms": 20.22,
+            "samples_ms": [
+              18.6,
+              19.984,
+              19.116,
+              18.824,
+              20.22
+            ]
+          },
+          "direct_post": {
+            "median_ms": 1.694,
+            "min_ms": 1.449,
+            "max_ms": 1.881,
+            "samples_ms": [
+              1.719,
+              1.694,
+              1.656,
+              1.881,
+              1.449
+            ]
+          }
+        },
+        {
+          "delta_records": 100,
+          "request_bytes": 31514,
+          "client_commit_file": {
+            "median_ms": 20.781,
+            "min_ms": 20.215,
+            "max_ms": 21.636,
+            "samples_ms": [
+              20.215,
+              20.781,
+              20.588,
+              21.395,
+              21.636
+            ]
+          },
+          "direct_post": {
+            "median_ms": 3.4,
+            "min_ms": 3.216,
+            "max_ms": 5.016,
+            "samples_ms": [
+              3.692,
+              3.4,
+              3.216,
+              3.244,
+              5.016
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}
