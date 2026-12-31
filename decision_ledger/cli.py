@@ -18,6 +18,9 @@ from ._term import Style, use_color
 from .stats import compute_stats, format_span
 from .chain import is_hex64
 from .verify import VerifyResult, verify_file
+from .checkpoint import (CheckpointError, CheckpointSourceError, check_checkpoint, create_checkpoint,
+                         read_checkpoint, read_key, write_checkpoint)
+from .errors import LedgerLockedError
 
 EXIT_OK, EXIT_BROKEN, EXIT_ERROR = 0, 1, 2
 
@@ -76,8 +79,25 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     if args.min_entries is not None and args.min_entries < 0:
         print("ERROR --min-entries must be >= 0", file=sys.stderr)
         return EXIT_ERROR
-    result = verify_file(args.ledger)
+    fields = (args.checkpoint, args.ledger_id, args.key_file)
+    if any(value is not None for value in fields) and not all(value is not None for value in fields):
+        print("ERROR --checkpoint, --ledger-id and --key-file must be supplied together", file=sys.stderr)
+        return EXIT_ERROR
+    checkpoint = None
+    if args.checkpoint is not None:
+        try:
+            checkpoint = read_checkpoint(args.checkpoint, ledger_id=args.ledger_id, key=read_key(args.key_file))
+        except CheckpointError as exc:
+            # A supplied but invalid commitment is an expectation failure, not a pass.
+            if args.format == "json":
+                print(json.dumps({"ok": False, "status": "checkpoint_invalid", "error": str(exc)}, sort_keys=True))
+            else:
+                print(f"FAIL checkpoint: {exc}")
+            return EXIT_BROKEN
+    result = verify_file(args.ledger, at_sequence=checkpoint.entries if checkpoint else None)
     checks = _expectations(args, result)
+    if checkpoint is not None:
+        checks.append(check_checkpoint(result, checkpoint))
     failed = [c for c in checks if not c["ok"]]
     ok = result.ok and not failed
     if args.format == "json":
@@ -103,9 +123,24 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     else:
         print(_status_line(result, style))
         for c in checks:
-            what = "head matches" if c["check"] == "expect_head" else f"at least {c['expected']} entries"
+            if c["check"] == "checkpoint":
+                what = f"authenticated checkpoint matches prefix of {c['checkpoint_entries']} entries"
+            else:
+                what = "head matches" if c["check"] == "expect_head" else f"at least {c['expected']} entries"
             print(style.dim(f"  expectation met: {what}"))
     return EXIT_OK if ok else EXIT_BROKEN
+
+
+def _cmd_checkpoint(args: argparse.Namespace) -> int:
+    key = read_key(args.key_file)
+    try:
+        cp = create_checkpoint(args.ledger, ledger_id=args.ledger_id, key=key)
+    except CheckpointSourceError as exc:
+        print(f"FAIL {args.ledger}: {exc}")
+        return EXIT_BROKEN
+    write_checkpoint(args.output, cp)
+    print(f"PASS checkpoint written: {cp.entries} entries, head {cp.head[:16]} to {args.output}")
+    return EXIT_OK
 
 
 def _cmd_report(args: argparse.Namespace) -> int:
@@ -162,8 +197,18 @@ def build_parser() -> argparse.ArgumentParser:
                    help="fail unless the verified chain ends at this externally recorded head hash")
     p.add_argument("--min-entries", metavar="N", type=int,
                    help="fail unless at least N entries verify")
+    p.add_argument("--checkpoint", help="authenticated checkpoint file for a verified prefix")
+    p.add_argument("--ledger-id", help="expected checkpoint ledger identity")
+    p.add_argument("--key-file", help="owner-only file containing 32 raw key bytes")
     p.add_argument("--format", choices=("text", "json"), default="text")
     p.set_defaults(func=_cmd_verify)
+
+    p = sub.add_parser("checkpoint", help="authenticate the current verified head and entry count")
+    p.add_argument("ledger")
+    p.add_argument("--ledger-id", required=True)
+    p.add_argument("--key-file", required=True)
+    p.add_argument("-o", "--output", required=True, help="new checkpoint path (must not already exist)")
+    p.set_defaults(func=_cmd_checkpoint)
 
     p = sub.add_parser("report", help="write a self-contained HTML audit report")
     p.add_argument("ledger", help="path to a ledger .jsonl file")
@@ -191,6 +236,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return args.func(args)
     except BrokenPipeError:  # pragma: no cover - e.g. `adl stats x | head`
         return EXIT_OK
+    except (CheckpointError, LedgerLockedError) as exc:
+        print(f"ERROR {exc}", file=sys.stderr)
+        return EXIT_ERROR
     except OSError as exc:
         print(f"ERROR {exc.filename or args.ledger}: {exc.strerror or exc}", file=sys.stderr)
         return EXIT_ERROR

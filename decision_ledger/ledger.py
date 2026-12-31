@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import threading
 import time
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterable, Optional, Union
 
-from .chain import GENESIS_HASH, KINDS, canonical_json, compute_hash, encode_line
+from .chain import GENESIS_HASH, KINDS, canonical_json, compute_hash, encode_line, is_utc_timestamp
 from .errors import InvalidEntryError, LedgerCorruptError, LedgerError, LedgerLockedError
-from .verify import check_shape, verify_file
+from .verify import check_shape, verify_stream
 
 try:  # POSIX advisory locking; the only platform-specific dependency.
     import fcntl
@@ -26,10 +27,12 @@ _TAIL_CHUNK = 64 * 1024
 def format_ts(value: Union[datetime, str]) -> str:
     """Render a timestamp as UTC ISO-8601 with microseconds and a ``Z`` suffix."""
     if isinstance(value, str):
+        if not is_utc_timestamp(value):
+            raise InvalidEntryError("clock must return a valid UTC ISO-8601 timestamp")
         return value
-    if value.tzinfo is None:
+    if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
         raise InvalidEntryError("clock returned a naive datetime; timestamps must be timezone-aware")
-    return value.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    return value.astimezone(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
 def _utc_now() -> datetime:
@@ -54,12 +57,14 @@ class Ledger:
         lock_timeout: Optional[float],
         clock: Clock,
         fsync: bool,
+        verify: bool,
     ) -> None:
         self.path = path
         self._fd: Optional[int] = fd
         self._lock_timeout = lock_timeout
         self._clock = clock
         self._fsync = fsync
+        self._verify = verify
         self._thread_lock = threading.Lock()
         self.seq = 0
         self.head = GENESIS_HASH
@@ -77,8 +82,8 @@ class Ledger:
     ) -> "Ledger":
         """Open (creating if needed) the ledger at ``path`` and resume its chain.
 
-        ``verify`` (default ``True``): recompute the *whole* chain before resuming, while
-        holding the append lock. Any break anywhere in the file raises
+        ``verify`` (default ``True``): recompute the *whole* chain before resuming and
+        before every append, while holding the append lock. Any break anywhere in the file raises
         :class:`LedgerCorruptError` naming the first broken seq. ``verify=False`` skips
         the full recompute and checks only the last line - an **unsafe resume** for very
         large ledgers: a break earlier in the file is NOT detected and new entries would
@@ -89,19 +94,27 @@ class Ledger:
         an aware ``datetime`` (or pre-formatted string), used for ``ts``; defaults to
         the current UTC time. ``fsync``: flush every append to stable storage.
 
+        New files are created with owner-only permissions; existing modes are unchanged.
+
         Always raises :class:`LedgerCorruptError` if the existing tail is partial or does
         not hash correctly - appending onto it would extend a broken chain.
         """
         if fcntl is None:  # pragma: no cover
             raise LedgerError("decision_ledger requires POSIX fcntl file locking (Linux/macOS)")
         path = os.fspath(path)
-        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o644)
-        ledger = cls(path, fd, lock_timeout=lock_timeout, clock=clock or _utc_now, fsync=fsync)
+        if lock_timeout is not None and lock_timeout < 0:
+            raise ValueError("lock_timeout must be non-negative or None")
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        ledger = cls(path, fd, lock_timeout=lock_timeout, clock=clock or _utc_now,
+                     fsync=fsync, verify=verify)
         try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise LedgerError("ledger must be a regular file")
             with ledger._locked():
+                ledger._assert_same_file()
                 ledger.seq, ledger.head = ledger._read_tail()
                 if verify:
-                    ledger._verify_full()
+                    ledger._verify_full(ledger.seq, ledger.head)
         except BaseException:
             ledger.close()
             raise
@@ -140,7 +153,12 @@ class Ledger:
         if self._fd is None:
             raise LedgerError("ledger is closed")
         with self._thread_lock, self._locked():
+            self._assert_same_file()
             last_seq, last_hash = self._read_tail()
+            if self._verify:
+                # Verify the entire history while the writer lock is held. A concurrent
+                # cooperating writer may legitimately have appended since our last call.
+                self._verify_full(last_seq, last_hash, previous=(self.seq, self.head))
             entry = {
                 "ts": format_ts(self._clock()),
                 "seq": last_seq + 1,
@@ -152,6 +170,10 @@ class Ledger:
             }
             entry["hash"] = compute_hash(last_hash, entry)
             line = encode_line(entry)
+            _, error = check_shape(line[:-1])
+            if error:
+                raise InvalidEntryError(error)
+            self._assert_same_file()
             written = os.write(self._fd, line)
             if written != len(line):  # pragma: no cover - only on a full disk
                 raise LedgerCorruptError(f"short write to {self.path}: {written} of {len(line)} bytes")
@@ -180,23 +202,35 @@ class Ledger:
             # Round-trip so the stored values are exactly what will be hashed later.
             payload = json.loads(canonical_json(payload))
             citations = json.loads(canonical_json(citations))
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, RecursionError) as exc:
             raise InvalidEntryError(f"payload/grounding is not JSON-serialisable: {exc}") from None
         return {"kind": kind, "actor": actor, "payload": payload, "grounding": citations}
 
     def _locked(self) -> "_FileLock":
         return _FileLock(self._fd, self.path, self._lock_timeout)
 
-    def _verify_full(self) -> None:
-        """Recompute the whole chain; raise if broken or not ending at the tail. Caller holds the lock."""
-        result = verify_file(self.path)
+    def _assert_same_file(self) -> None:
+        """Do not append via a stale handle after path replacement/unlink."""
+        try:
+            named = os.stat(self.path, follow_symlinks=False)
+        except OSError as exc:
+            raise LedgerCorruptError(f"{self.path}: ledger path is no longer accessible") from exc
+        if not stat.S_ISREG(named.st_mode) or not os.path.samestat(named, os.fstat(self._fd)):
+            raise LedgerCorruptError(f"{self.path}: ledger path was replaced; refusing to append")
+
+    def _verify_full(self, tail_seq: int, tail_head: str, *, previous=None) -> None:
+        """Verify the locked descriptor, including this handle's last known prefix."""
+        with os.fdopen(os.dup(self._fd), "rb") as stream:
+            result = verify_stream(stream, self.path, at_sequence=previous[0] if previous else None)
         if not result.ok:
             raise LedgerCorruptError(
                 f"{self.path}: {result.first_break.message()}; refusing to append to a broken chain. "
                 f"Run 'adl verify {self.path}'."
             )
-        if (result.entries, result.head) != (self.seq, self.head):  # pragma: no cover - defensive
+        if (result.entries, result.head) != (tail_seq, tail_head):
             raise LedgerCorruptError(f"{self.path}: full verification disagrees with the tail entry")
+        if previous and result.prefix_head != previous[1]:
+            raise LedgerCorruptError(f"{self.path}: previously observed history changed; refusing to append")
 
     def _read_tail(self) -> tuple[int, str]:
         """Return (seq, hash) of the last entry on disk, validating it. Caller holds the lock."""

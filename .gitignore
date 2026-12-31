@@ -28,3 +28,8 @@ report*.html
 .DS_Store
 .idea/
 .vscode/
+
+# Local audit checkpoint/secret artifacts (store production keys elsewhere)
+*.adl-key
+*.adl-checkpoint
+.adl-private/

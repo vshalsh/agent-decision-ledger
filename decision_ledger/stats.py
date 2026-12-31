@@ -63,7 +63,7 @@ def format_span(seconds: Optional[float]) -> str:
 
 def compute_stats(path: str | os.PathLike, result: Optional[VerifyResult] = None) -> LedgerStats:
     path = os.fspath(path)
-    if result is None or not result.parsed:
+    if result is None or (not result.parsed and (result.entries or result.first_break)):
         result = verify_file(path, collect=True)
     entries = [p.entry for p in result.parsed if p.entry is not None]
     kinds = Counter(e["kind"] for e in entries)

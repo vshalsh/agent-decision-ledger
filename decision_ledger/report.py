@@ -5,6 +5,7 @@ from __future__ import annotations
 import html
 import json
 import os
+import tempfile
 from datetime import datetime, timezone
 from typing import Any, Optional
 
@@ -189,7 +190,7 @@ def render_report(
 ) -> str:
     """Return the full HTML document for the ledger at ``path``."""
     path = os.fspath(path)
-    if result is None or not result.parsed:
+    if result is None or (not result.parsed and (result.entries or result.first_break)):
         result = verify_file(path, collect=True)
     stats: LedgerStats = compute_stats(path, result)
     brk = result.first_break
@@ -257,25 +258,24 @@ def render_report(
             return "broken"
         return "unverified" if seq > brk.seq else None
 
-    entries = [p.entry for p in result.parsed if p.entry is not None]
+    entries = [p for p in result.parsed if p.entry is not None]
     bad_lines = [p for p in result.parsed if p.entry is None]
     far_future = datetime.max.replace(tzinfo=timezone.utc)
-    ordered = sorted(entries, key=lambda e: (parse_ts(e["ts"]) or far_future, e["seq"]))
+    ordered = sorted(entries, key=lambda p: (parse_ts(p.entry["ts"]) or far_future, p.line))
     timeline: list[str] = []
     current = None
-    for entry in ordered:
+    for parsed in ordered:
+        entry = parsed.entry
         bucket = _bucket(entry["ts"])
         if bucket != current:
             timeline.append(f"<h3>{_e(bucket)}</h3>")
             current = bucket
-        timeline.append(_entry_html(entry, status_of(entry["seq"]), brk.label if brk else ""))
+        timeline.append(_entry_html(entry, status_of(parsed.line), brk.label if brk else ""))
 
     if bad_lines:
-        raw_by_line = _raw_lines(path, {p.line for p in bad_lines})
         timeline.append("<h3>Malformed lines</h3>")
         for p in bad_lines:
-            raw = raw_by_line.get(p.line, "")
-            snippet = raw if len(raw) <= 400 else raw[:400] + "..."
+            snippet = p.raw_preview
             label = "CHAIN BROKEN" if brk and p.line == brk.line else "UNVERIFIED"
             badge = "st-danger" if label == "CHAIN BROKEN" else "st-warn"
             cls = "broken" if label == "CHAIN BROKEN" else "unverified"
@@ -335,19 +335,20 @@ def render_report(
     return ("\n".join(doc) + "\n").encode("utf-8", "backslashreplace").decode("utf-8")
 
 
-def _raw_lines(path: str, wanted: set) -> dict:
-    out = {}
-    with open(path, "rb") as fh:
-        for n, raw in enumerate(fh, start=1):
-            if n in wanted:
-                out[n] = raw.rstrip(b"\n").decode("ascii", errors="replace")
-    return out
-
-
 def write_report(path: str | os.PathLike, output: str | os.PathLike, **kwargs: Any) -> VerifyResult:
-    """Render the report for ``path`` into ``output``; return the chain verification result."""
+    """Render a snapshot to an owner-only file, without overwriting the ledger."""
+    output = os.path.abspath(output)
+    if os.path.exists(output) and os.path.samefile(path, output):
+        raise OSError("report output must not be the ledger itself")
     result = verify_file(path, collect=True)
     document = render_report(path, result=result, **kwargs)
-    with open(output, "w", encoding="utf-8") as fh:
-        fh.write(document)
+    fd, temp = tempfile.mkstemp(prefix=".adl-report-", dir=os.path.dirname(output))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(document)
+            fh.flush()
+        os.replace(temp, output)
+    finally:
+        if os.path.exists(temp):
+            os.unlink(temp)
     return result

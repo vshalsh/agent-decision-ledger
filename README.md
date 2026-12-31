@@ -42,8 +42,8 @@ with Ledger.open("ledger.jsonl") as ledger:
 
 | API | Notes |
 |---|---|
-| `Ledger.open(path, *, lock_timeout=10.0, clock=None, fsync=True, verify=True)` | Creates the file if it doesn't exist. Reopening an existing ledger first recomputes the **whole** chain (holding the append lock) and then resumes from the last line. A break anywhere in the file raises `LedgerCorruptError` naming the first broken seq, so nothing is ever appended to a broken chain. |
-| `Ledger.open(path, verify=False)` | **Unsafe resume**, for very large ledgers where a full recompute on every open is too slow. Only the last line is checked (a partial or self-inconsistent tail still raises), so a break *earlier* in the file is **not** detected and new entries would extend a broken chain. If you use it, run `adl verify` out of band, e.g. in CI or on a schedule. |
+| `Ledger.open(path, *, lock_timeout=10.0, clock=None, fsync=True, verify=True)` | Creates the file if it doesn't exist. Reopening **and every append** recompute the whole chain while holding the append lock. A break raises `LedgerCorruptError` naming the first broken sequence. Each open handle also remembers its last verified prefix, rejecting a clean rollback or replacement of that observed history. New files are created with owner-only permissions. |
+| `Ledger.open(path, verify=False)` | **Unsafe fast mode**, for large ledgers where a full recompute before every append is too slow. Only the last line is checked (a partial or self-inconsistent tail still raises), so a break *earlier* in the file is **not** detected and new entries would extend a broken chain. If you use it, run `adl verify` out of band, e.g. in CI or on a schedule. |
 | `ledger.record(kind, actor, payload, grounding=None)` | `kind` must be one of `decision`, `tool_call`, `tool_result`, `observation`, `human_approval`. Any other kind raises `InvalidEntryError`. `actor` is a non-empty string, `payload` is a JSON-serialisable dict, and `grounding` is a list of citation dicts, each with a non-empty `source`. |
 | `ledger.seq`, `ledger.head` | The sequence number and hash of the last entry written. |
 | `verify_file(path)` | Returns a `VerifyResult` (`ok`, `entries`, `head`, `first_break`). |
@@ -63,13 +63,16 @@ another writer is holding it. Nothing was written.
 
 ```
 adl verify LEDGER [--format text|json] [--expect-head HASH] [--min-entries N]
+                  [--checkpoint FILE --ledger-id ID --key-file FILE]
                                            recompute the whole chain
+adl checkpoint LEDGER --ledger-id ID --key-file FILE -o NEW_CHECKPOINT
+                                           authenticate the verified head and count
 adl report LEDGER -o REPORT.html [--title]  write a self-contained HTML audit report
 adl stats  LEDGER [--format text|json]     counts by kind and actor, time span, chain status
 ```
 
-Exit codes are the same for all three commands. `0` means the chain verified (and, for
-`verify`, every `--expect-head` / `--min-entries` expectation was met). `1` means the chain is
+Exit codes are the same for all four commands. `0` means the chain verified (and, for
+`verify`, every supplied expectation was met). `1` means the chain is
 broken or an expectation failed. `2` means a usage or I/O error, such as a missing file or a
 directory passed instead of a file. `stats` and `report` therefore also exit `1` on a broken
 chain, so a CI gate built on any of them cannot pass a tampered ledger; `report` still writes
@@ -293,7 +296,7 @@ trusted." The broken entry has a red `CHAIN BROKEN` badge, and every later entry
 
 **Scope of the guarantee.** A hash chain is *tamper-evident*, not tamper-proof. Someone who
 can rewrite the whole file can also recompute every hash after the point they changed.
-External anchoring is planned for a future version. Until then, use the pattern below.
+ADL can now create authenticated HMAC checkpoints. Independent storage and key custody are still deployment responsibilities. See the patterns below.
 
 ### Detecting truncation
 
@@ -322,8 +325,7 @@ ledger. Recommended pattern:
    ```
 
    For an append-only ledger that has kept growing since the head was recorded, use
-   `--min-entries` on its own, or check that the recorded head still appears as the `hash` of
-   entry `<recorded count>`.
+   the authenticated prefix checkpoint described below. `--min-entries` alone checks length, not historical identity.
 
 If an expectation fails, `adl verify` exits `1`:
 
@@ -336,9 +338,61 @@ FAIL ledger.jsonl: too few entries: 0 verified, expected at least 1 (ledger trun
 With `--format json`, the output adds a `checks` list, sets `ok` to `false` and sets `status`
 to `expectation_failed`.
 
-## Not in scope (v0.1)
+### Authenticated checkpoints (including growing ledgers)
 
-- Distributed or Merkle anchoring, blockchains, signing keys
+A checkpoint commits to an explicit ledger identity, event count and head using HMAC-SHA256.
+The verifier authenticates the checkpoint with a 32-byte secret key and checks the hash at the
+recorded sequence, so additional valid events are allowed while clean truncation and replacement
+of the committed prefix are rejected. The entire present chain must still verify.
+
+Run these commands **from a trusted checkpointing environment**, not from the agent's account.
+Choose a separate directory or protected store inaccessible to the agent; do not put keys
+or checkpoints in source control. Example with a securely provisioned key:
+
+```sh
+# Example only. In production the trusted audit service manages the key and destination.
+umask 077
+python -c 'import secrets; from pathlib import Path; p=Path("audit.adl-key"); f=p.open("xb"); f.write(secrets.token_bytes(32)); f.close()'
+adl checkpoint ledger.jsonl --ledger-id refund-run-001 --key-file audit.adl-key -o run-001.adl-checkpoint
+adl verify ledger.jsonl --checkpoint run-001.adl-checkpoint --ledger-id refund-run-001 --key-file audit.adl-key
+```
+
+The output checkpoint is owner-only and will not overwrite an existing file. The verifier
+requires the expected ledger identity, a matching authentication code, and the exact prefix
+hash. The key file must contain exactly 32 raw bytes and be owner-only on POSIX. A failed
+checkpoint authentication or comparison exits 1; usage or file I/O errors exit 2.
+JSON verification output includes the checkpoint comparison under `checks`.
+
+This is **symmetric authentication**, not a public-key digital signature: any key holder can
+create a valid checkpoint. Protect the latest trusted checkpoint independently against
+rollback or deletion, protect the key in a separate trust domain, and bind the expected
+ledger identity outside the agent. ADL does not automatically publish checkpoints to
+external storage and cannot detect omitted or false events at ingestion. An empty checkpoint
+does not attest any events. The JSONL event format and golden hash vectors are unchanged.
+
+### Security and performance notes
+
+- New ledgers, reports and checkpoints are created with owner-only permissions on POSIX.
+  Existing ledger permissions are not silently changed; review existing files before use.
+- The writer rejects symlink targets and stale handles after path replacement. POSIX locks
+  coordinate cooperating readers and writers, not actors that bypass the lock.
+- The default append performs a full verified scan; this detects earlier corruption while
+  a handle remains open, but costs linear time in the current ledger size per append
+  (quadratic aggregate work over a large growing run). Use smaller independently checkpointed
+  runs; `verify=False` is only an explicit unsafe performance trade-off.
+- Verification checks valid UTC ISO-8601 timestamps and non-empty evidence sources in
+  addition to the original shape and hashes. It will reject malformed legacy records.
+  Timestamps are not a trusted time service, actor strings are not authenticated identities,
+  and a reference does not validate the contents of the cited document.
+- Reports contain recorded payloads and evidence. Minimize or redact sensitive data before
+  calling `record()`; this release does not implement automatic redaction or encryption.
+- An authenticated checkpoint is only as trustworthy as the process creating it. This
+  implementation is not evidence of regulatory compliance, complete capture, or decision correctness.
+
+## Not in scope (current alpha)
+
+- Automatic remote checkpoint publishing, distributed or Merkle anchoring, asymmetric signatures / KMS integration
+- Authenticated actor identities, policy enforcement, automatic redaction, encryption
 - Real-time streaming and OpenTelemetry export (candidates for v2)
 - Windows support (needs a non-`fcntl` lock)
 
@@ -348,7 +402,10 @@ to `expectation_failed`.
 python -m venv .venv && . .venv/bin/activate
 pip install -e '.[test]'
 pytest
+python -m unittest discover -s tests -p test_hardening.py -v
 ```
+
+See [roadmap and security boundaries](docs/ROADMAP.md) for remaining milestones.
 
 ## License
 

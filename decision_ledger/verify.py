@@ -17,10 +17,17 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from dataclasses import dataclass, field
-from typing import Iterator, Optional
+from typing import BinaryIO, Iterator, Optional
 
-from .chain import FIELDS, GENESIS_HASH, KINDS, canonical_json, compute_hash, is_hex64
+try:
+    import fcntl
+except ImportError:  # verification remains available on non-POSIX
+    fcntl = None
+
+from .errors import LedgerLockedError
+from .chain import FIELDS, GENESIS_HASH, KINDS, canonical_json, compute_hash, is_hex64, is_utc_timestamp
 
 MALFORMED = "malformed_line"
 SEQUENCE_GAP = "sequence_gap"
@@ -56,6 +63,7 @@ class ParsedLine:
     line: int
     entry: Optional[dict]  # None when the line could not be parsed into a valid entry shape
     error: Optional[str]  # structural problem (malformed), if any
+    raw_preview: str = ""  # bounded original bytes from this same snapshot
 
 
 @dataclass
@@ -66,6 +74,7 @@ class VerifyResult:
     head: str  # hash of the last verified entry (GENESIS_HASH for an empty ledger)
     first_break: Optional[Break] = None
     parsed: list = field(default_factory=list, repr=False)  # every ParsedLine, for report/stats
+    prefix_head: Optional[str] = None  # only populated when a sequence is requested
 
     def to_dict(self) -> dict:
         return {
@@ -90,6 +99,8 @@ def check_shape(raw: bytes) -> tuple[Optional[dict], Optional[str]]:
         obj = json.loads(text)
     except json.JSONDecodeError as exc:
         return None, f"invalid JSON ({exc.msg} at column {exc.colno})"
+    except (ValueError, RecursionError):
+        return None, "JSON exceeds parser limits"
     if not isinstance(obj, dict):
         return None, "line is not a JSON object"
     keys = set(obj)
@@ -103,53 +114,79 @@ def check_shape(raw: bytes) -> tuple[Optional[dict], Optional[str]]:
     if not isinstance(seq, int) or isinstance(seq, bool):
         return None, "field 'seq' is not an integer"
     for name in ("ts", "actor", "kind"):
-        if not isinstance(obj[name], str) or not obj[name]:
+        if not isinstance(obj[name], str) or not obj[name].strip():
             return None, f"field '{name}' is not a non-empty string"
+    if not is_utc_timestamp(obj["ts"]):
+        return None, "field 'ts' is not a valid UTC ISO-8601 timestamp"
     if obj["kind"] not in KINDS:
         return None, f"unknown kind {obj['kind']!r}"
     if not isinstance(obj["payload"], dict):
         return None, "field 'payload' is not an object"
     if not isinstance(obj["grounding"], list) or not all(isinstance(g, dict) for g in obj["grounding"]):
         return None, "field 'grounding' is not a list of objects"
+    for cite in obj["grounding"]:
+        if not isinstance(cite.get("source"), str) or not cite["source"].strip():
+            return None, "grounding citation needs a non-empty string 'source'"
     for name in ("prev_hash", "hash"):
         if not is_hex64(obj[name]):
             return None, f"field '{name}' is not 64 lowercase hex characters"
     try:
         canonical = canonical_json(obj)
-    except ValueError:
-        return None, "contains non-finite numbers"
+    except (ValueError, RecursionError):
+        return None, "contains non-finite numbers or exceeds serialization limits"
     if canonical != text:
         return obj, "bytes are not the canonical encoding (line was edited)"
     return obj, None
 
 
-def iter_lines(path: str) -> Iterator[tuple[int, bytes, bool]]:
-    """Yield (line_no, raw_without_newline, terminated) for every physical line."""
-    with open(path, "rb") as fh:
-        for n, raw in enumerate(fh, start=1):
-            terminated = raw.endswith(b"\n")
-            yield n, raw[:-1] if terminated else raw, terminated
+def iter_lines(stream: BinaryIO) -> Iterator[tuple[int, bytes, bool]]:
+    for n, raw in enumerate(stream, start=1):
+        terminated = raw.endswith(b"\n")
+        yield n, raw[:-1] if terminated else raw, terminated
 
 
-def verify_file(path: str | os.PathLike, *, collect: bool = False) -> VerifyResult:
-    """Recompute the whole chain of the ledger at ``path``.
+def verify_file(path: str | os.PathLike, *, collect: bool = False,
+                at_sequence: Optional[int] = None) -> VerifyResult:
+    """Verify a consistent snapshot of a ledger (shared lock on POSIX).
 
-    With ``collect=True`` every line (also those after a break) is parsed and kept in
-    ``result.parsed`` so reports and stats can show the full, partially trusted picture.
+    ``at_sequence`` captures the verified prefix hash without retaining all entries.
+    On non-POSIX, callers must supply a quiescent file.
     """
     path = os.fspath(path)
+    with open(path, "rb") as stream:
+        if fcntl is not None:
+            deadline = time.monotonic() + 10
+            while True:
+                try:
+                    fcntl.flock(stream.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise LedgerLockedError("could not obtain a ledger verification snapshot within 10s")
+                    time.sleep(0.01)
+        return verify_stream(stream, path, collect=collect, at_sequence=at_sequence)
+
+
+def verify_stream(stream: BinaryIO, path: str, *, collect: bool = False,
+                  at_sequence: Optional[int] = None) -> VerifyResult:
+    """Verify an open stream; the caller is responsible for locking it."""
+    if at_sequence is not None and (type(at_sequence) is not int or at_sequence < 0):
+        raise ValueError("at_sequence must be a non-negative integer")
+    stream.seek(0)
+    prefix_head = GENESIS_HASH if at_sequence == 0 else None
     prev_hash = GENESIS_HASH
     verified = 0
     first_break: Optional[Break] = None
     parsed: list[ParsedLine] = []
 
-    for line_no, raw, terminated in iter_lines(path):
+    for line_no, raw, terminated in iter_lines(stream):
         expected_seq = line_no
         entry, error = check_shape(raw)
         if error is None and not terminated:
             error = "final line is not newline-terminated (truncated or edited)"
         if collect:
-            parsed.append(ParsedLine(line_no, entry if error is None else None, error))
+            preview = (raw[:400].decode("ascii", errors="replace") + ("..." if len(raw) > 400 else "")) if error else ""
+            parsed.append(ParsedLine(line_no, entry if error is None else None, error, preview))
         if first_break is not None:
             if not collect:
                 break
@@ -182,6 +219,8 @@ def verify_file(path: str | os.PathLike, *, collect: bool = False) -> VerifyResu
             else:
                 prev_hash = entry["hash"]
                 verified += 1
+                if verified == at_sequence:
+                    prefix_head = prev_hash
 
     return VerifyResult(
         path=path,
@@ -190,4 +229,5 @@ def verify_file(path: str | os.PathLike, *, collect: bool = False) -> VerifyResu
         head=prev_hash,
         first_break=first_break,
         parsed=parsed,
+        prefix_head=prefix_head,
     )
