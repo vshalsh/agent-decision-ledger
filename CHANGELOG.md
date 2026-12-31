@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased — reproducibility package
+
+- Added `scripts/reproduce.py`, which reruns the evidence scripts and compares every field that
+  is not declared machine-dependent with the committed results; `REPRODUCING.md` maps claims to
+  commands and results. Added hashed lock files, a container recipe, a CI job, citation and
+  archive metadata, and `docs/RELEASE.md`.
+- Committed the output of `bench/reproduce_integrity.py`, of which only a summary existed.
+- Library, ledger format and existing results are unchanged.
+
 ## Unreleased — governed refunds reference integration
 
 - Added `examples/governed_refunds/`: a LangGraph agent and, in a separate process, a gateway service

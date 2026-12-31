@@ -156,8 +156,8 @@ and needs no CDN. It contains:
 - entries after a break flagged `UNVERIFIED`, and malformed lines shown with their raw bytes;
 - kind filters that use a small inline script. Without the script, everything is shown.
 
-Its colours come from the palette at the top of `decision_ledger/report.py` and no others are used. A print stylesheet swaps to
-a light background.
+Its colours come from the palette at the top of `decision_ledger/report.py` and no others are
+used. A print stylesheet swaps to a light background.
 
 ## Ledger format
 
@@ -272,8 +272,8 @@ from the raw ledger bytes.
   seq of the line that contains that byte. The smoke tests flip 25 random single bits in the
   264-entry demo ledger. During development, every byte of a 26-entry ledger was mutated
   with four XOR masks (48,936 mutations), and all of them were caught at the correct seq; no
-  script or output of that run is in the repository. The test seat's `tests/test_grounding.py::test_chain_recompute` covers the ≥20-mutation sample
-  from the brief.
+  script or output of that run is in the repository. The test seat's
+  `tests/test_grounding.py::test_chain_recompute` covers the ≥20-mutation sample from the brief.
 
 **2. Report-fidelity verifier.** The HTML report must match the JSONL file it was rendered
 from.
@@ -466,8 +466,8 @@ the cases and the two HMAC keys.
 `reconcile.json` and `run.json` to its output directory. `run.json` states whether the model
 was live or scripted and how the processes were isolated. One live run has been made, but its
 evidence is not in this repository and cannot be reconciled again; see
-[REPRODUCING.md](REPRODUCING.md#live-model-evaluation). `tests/test_governed_refunds_smoke.py` runs the scripted model, including four
-adversarial scripts.
+[REPRODUCING.md](REPRODUCING.md#live-model-evaluation).
+`tests/test_governed_refunds_smoke.py` runs the scripted model, including four adversarial scripts.
 
 **What a user sees on failure** (exit code 1): the failed checks, the records concerned and the
 reason, for example when an amount in the business data was changed afterwards:
