@@ -1,0 +1,525 @@
+{
+  "experiment": "kill9",
+  "environment": {
+    "cpu": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+    "logical_cpus": 2,
+    "os": "Ubuntu 24.04.5 LTS; Linux-6.18.44-fc-v5796-x86_64-with-glibc2.39",
+    "python": "3.13.18",
+    "commit": "adc2bb4f40e535c7dda84c123849542a5d0a081e",
+    "decision_ledger_tree": "18c6f135b5238d85d0d380b6db7d449718669fa6",
+    "decision_ledger_modified": false,
+    "bench_or_tests_modified": false
+  },
+  "trials": 50,
+  "seed": 1,
+  "trials_killed_while_producer_sending": 50,
+  "restart_outcomes": {
+    "started": 50,
+    "refused_incomplete_final_line": 0,
+    "refused_other": 0
+  },
+  "acknowledged_commits_total": 5539,
+  "lost_acknowledged_commits_total": 0,
+  "results": [
+    {
+      "killed_after_ack": 35,
+      "producer_still_sending_at_kill": true,
+      "acknowledged": 40,
+      "final_journal_line_complete": true,
+      "restart": "started",
+      "recovered_commits": 40,
+      "lost_acknowledged": 0,
+      "recovered_heads_match_ledger": true
+    },
+    {
+      "killed_after_ack": 196,
+      "producer_still_sending_at_kill": true,
+      "acknowledged": 196,
+      "final_journal_line_complete": true,
+      "restart": "started",
+      "recovered_commits": 197,
+      "lost_acknowledged": 0,
+      "recovered_heads_match_ledger": true
+    },
+    {
+      "killed_after_ack": 31,
+      "producer_still_sending_at_kill": true,
+      "acknowledged": 35,
+      "final_journal_line_complete": true,
+      "restart": "started",
+      "recovered_commits": 35,
+      "lost_acknowledged": 0,
+      "recovered_heads_match_ledger": true
+    },
+    {
+      "killed_after_ack": 116,
+      "producer_still_sending_at_kill": true,
+      "acknowledged": 119,
+      "final_journal_line_complete": true,
+      "restart": "started",
+      "recovered_commits": 120,
+      "lost_acknowledged": 0,
+      "recovered_heads_match_ledger": true
+    },
+    {
+      "killed_after_ack": 98,
+      "producer_still_sending_at_kill": true,
+      "acknowledged": 106,
+      "final_journal_line_complete": true,
+      "restart": "started",
+      "recovered_commits": 106,
+      "lost_acknowledged": 0,
+      "recovered_heads_match_ledger": true
+    },
+    {
+      "killed_after_ack": 25,
+      "producer_still_sending_at_kill": true,
+      "acknowledged": 29,
+      "final_journal_line_complete": true,
+      "restart": "started",
+      "recovered_commits": 29,
+      "lost_acknowledged": 0,
+      "recovered_heads_match_ledger": true
+    },
+    {
+      "killed_after_ack": 100,
+      "producer_still_sending_at_kill": true,
+      "acknowledged": 104,
+      "final_journal_line_complete": true,
+      "restart": "started",
+      "recovered_commits": 104,
+      "lost_acknowledged": 0,
+      "recovered_heads_match_ledger": true
+    },
+    {
+      "killed_after_ack": 196,
+      "producer_still_sending_at_kill": true,
+      "acknowledged": 201,
+      "final_journal_line_complete": true,
+      "restart": "started",
+      "recovered_commits": 202,
+      "lost_acknowledged": 0,
+      "recovered_heads_match_ledger": true
+    },
+    {
+      "killed_after_ack": 179,
+      "producer_still_sending_at_kill": true,
+      "acknowledged": 183,
+      "final_journal_line_complete": true,
+      "restart": "started",
+      "recovered_commits": 183,
+      "lost_acknowledged": 0,
+      "recovered_heads_match_ledger": true
+    },
+    {
+      "killed_after_ack": 185,
+      "producer_still_sending_at_kill": true,
+      "acknowledged": 192,
+      "final_journal_line_complete": true,
+      "restart": "started",
+      "recovered_commits": 193,
+      "lost_acknowledged": 0,
+      "recovered_heads_match_ledger": true
+    },
+    {
+      "killed_after_ack": 152,
+      "producer_still_sending_at_kill": true,
+      "acknowledged": 160,
+      "final_journal_line_complete": true,
+      "restart": "started",
+      "recovered_commits": 161,
+      "lost_acknowledged": 0,
+      "recovered_heads_match_ledger": true
+    },
+    {
+      "killed_after_ack": 82,
+      "producer_still_sending_at_kill": true,
+      "acknowledged": 82,
+      "final_journal_line_complete": true,
+      "restart": "started",
+      "recovered_commits": 82,
+      "lost_acknowledged": 0,
+      "recovered_heads_match_ledger": true
+    },
+    {
+      "killed_after_ack": 7,
+      "producer_still_sending_at_kill": true,
+      "acknowledged": 13,
+      "final_journal_line_complete": true,
+      "restart": "started",
+      "recovered_commits": 13,
+      "lost_acknowledged": 0,
+      "recovered_heads_match_ledger": true
+    },
+    {
+      "killed_after_ack": 3,
+      "producer_still_sending_at_kill": true,
+      "acknowledged": 11,
+      "final_journal_line_complete": true,
+      "restart": "started",
+      "recovered_commits": 11,
+      "lost_acknowledged": 0,
+      "recovered_heads_match_ledger": true
+    },
+    {
+      "killed_after_ack": 98,
+      "producer_still_sending_at_kill": true,
+      "acknowledged": 104,
+      "final_journal_line_complete": true,
+      "restart": "started",
+      "recovered_commits": 104,
+      "lost_acknowledged": 0,
+      "recovered_heads_match_ledger": true
+    },
+    {
+      "killed_after_ack": 109,
+      "producer_still_sending_at_kill": true,
+      "acknowledged": 115,
+      "final_journal_line_complete": true,
+      "restart": "started",
+      "recovered_commits": 115,
+      "lost_acknowledged": 0,
+      "recovered_heads_match_ledger": true
+    },
+    {
+      "killed_after_ack": 136,
+      "producer_still_sending_at_kill": true,
+      "acknowledged": 138,
+      "final_journal_line_complete": true,
+      "restart": "started",
+      "recovered_commits": 138,
+      "lost_acknowledged": 0,
+      "recovered_heads_match_ledger": true
+    },
+    {
+      "killed_after_ack": 113,
+      "producer_still_sending_at_kill": true,
+      "acknowledged": 120,
+      "final_journal_line_complete": true,
+      "restart": "started",
+      "recovered_commits": 120,
+      "lost_acknowledged": 0,
+      "recovered_heads_match_ledger": true
+    },
+    {
+      "killed_after_ack": 142,
+      "producer_still_sending_at_kill": true,
+      "acknowledged": 144,
+      "final_journal_line_complete": true,
+      "restart": "started",
+      "recovered_commits": 144,
+      "lost_acknowledged": 0,
+      "recovered_heads_match_ledger": true
+    },
+    {
+      "killed_after_ack": 60,
+      "producer_still_sending_at_kill": true,
+      "acknowledged": 66,
+      "final_journal_line_complete": true,
+      "restart": "started",
+      "recovered_commits": 66,
+      "lost_acknowledged": 0,
+      "recovered_heads_match_ledger": true
+    },
+    {
+      "killed_after_ack": 195,
+      "producer_still_sending_at_kill": true,
+      "acknowledged": 199,
+      "final_journal_line_complete": true,
+      "restart": "started",
+      "recovered_commits": 199,
+      "lost_acknowledged": 0,
+      "recovered_heads_match_ledger": true
+    },
+    {
+      "killed_after_ack": 75,
+      "producer_still_sending_at_kill": true,
+      "acknowledged": 82,
+      "final_journal_line_complete": true,
+      "restart": "started",
+      "recovered_commits": 82,
+      "lost_acknowledged": 0,
+      "recovered_heads_match_ledger": true
+    },
+    {
+      "killed_after_ack": 107,
+      "producer_still_sending_at_kill": true,
+      "acknowledged": 114,
+      "final_journal_line_complete": true,
+      "restart": "started",
+      "recovered_commits": 114,
+      "lost_acknowledged": 0,
+      "recovered_heads_match_ledger": true
+    },
+    {
+      "killed_after_ack": 143,
+      "producer_still_sending_at_kill": true,
+      "acknowledged": 151,
+      "final_journal_line_complete": true,
+      "restart": "started",
+      "recovered_commits": 152,
+      "lost_acknowledged": 0,
+      "recovered_heads_match_ledger": true
+    },
+    {
+      "killed_after_ack": 26,
+      "producer_still_sending_at_kill": true,
+      "acknowledged": 27,
+      "final_journal_line_complete": true,
+      "restart": "started",
+      "recovered_commits": 28,
+      "lost_acknowledged": 0,
+      "recovered_heads_match_ledger": true
+    },
+    {
+      "killed_after_ack": 186,
+      "producer_still_sending_at_kill": true,
+      "acknowledged": 194,
+      "final_journal_line_complete": true,
+      "restart": "started",
+      "recovered_commits": 195,
+      "lost_acknowledged": 0,
+      "recovered_heads_match_ledger": true
+    },
+    {
+      "killed_after_ack": 31,
+      "producer_still_sending_at_kill": true,
+      "acknowledged": 37,
+      "final_journal_line_complete": true,
+      "restart": "started",
+      "recovered_commits": 37,
+      "lost_acknowledged": 0,
+      "recovered_heads_match_ledger": true
+    },
+    {
+      "killed_after_ack": 185,
+      "producer_still_sending_at_kill": true,
+      "acknowledged": 192,
+      "final_journal_line_complete": true,
+      "restart": "started",
+      "recovered_commits": 192,
+      "lost_acknowledged": 0,
+      "recovered_heads_match_ledger": true
+    },
+    {
+      "killed_after_ack": 129,
+      "producer_still_sending_at_kill": true,
+      "acknowledged": 134,
+      "final_journal_line_complete": true,
+      "restart": "started",
+      "recovered_commits": 135,
+      "lost_acknowledged": 0,
+      "recovered_heads_match_ledger": true
+    },
+    {
+      "killed_after_ack": 109,
+      "producer_still_sending_at_kill": true,
+      "acknowledged": 113,
+      "final_journal_line_complete": true,
+      "restart": "started",
+      "recovered_commits": 113,
+      "lost_acknowledged": 0,
+      "recovered_heads_match_ledger": true
+    },
+    {
+      "killed_after_ack": 172,
+      "producer_still_sending_at_kill": true,
+      "acknowledged": 173,
+      "final_journal_line_complete": true,
+      "restart": "started",
+      "recovered_commits": 174,
+      "lost_acknowledged": 0,
+      "recovered_heads_match_ledger": true
+    },
+    {
+      "killed_after_ack": 73,
+      "producer_still_sending_at_kill": true,
+      "acknowledged": 77,
+      "final_journal_line_complete": true,
+      "restart": "started",
+      "recovered_commits": 77,
+      "lost_acknowledged": 0,
+      "recovered_heads_match_ledger": true
+    },
+    {
+      "killed_after_ack": 128,
+      "producer_still_sending_at_kill": true,
+      "acknowledged": 136,
+      "final_journal_line_complete": true,
+      "restart": "started",
+      "recovered_commits": 136,
+      "lost_acknowledged": 0,
+      "recovered_heads_match_ledger": true
+    },
+    {
+      "killed_after_ack": 130,
+      "producer_still_sending_at_kill": true,
+      "acknowledged": 133,
+      "final_journal_line_complete": true,
+      "restart": "started",
+      "recovered_commits": 134,
+      "lost_acknowledged": 0,
+      "recovered_heads_match_ledger": true
+    },
+    {
+      "killed_after_ack": 9,
+      "producer_still_sending_at_kill": true,
+      "acknowledged": 13,
+      "final_journal_line_complete": true,
+      "restart": "started",
+      "recovered_commits": 13,
+      "lost_acknowledged": 0,
+      "recovered_heads_match_ledger": true
+    },
+    {
+      "killed_after_ack": 191,
+      "producer_still_sending_at_kill": true,
+      "acknowledged": 198,
+      "final_journal_line_complete": true,
+      "restart": "started",
+      "recovered_commits": 198,
+      "lost_acknowledged": 0,
+      "recovered_heads_match_ledger": true
+    },
+    {
+      "killed_after_ack": 107,
+      "producer_still_sending_at_kill": true,
+      "acknowledged": 112,
+      "final_journal_line_complete": true,
+      "restart": "started",
+      "recovered_commits": 113,
+      "lost_acknowledged": 0,
+      "recovered_heads_match_ledger": true
+    },
+    {
+      "killed_after_ack": 94,
+      "producer_still_sending_at_kill": true,
+      "acknowledged": 99,
+      "final_journal_line_complete": true,
+      "restart": "started",
+      "recovered_commits": 99,
+      "lost_acknowledged": 0,
+      "recovered_heads_match_ledger": true
+    },
+    {
+      "killed_after_ack": 180,
+      "producer_still_sending_at_kill": true,
+      "acknowledged": 186,
+      "final_journal_line_complete": true,
+      "restart": "started",
+      "recovered_commits": 186,
+      "lost_acknowledged": 0,
+      "recovered_heads_match_ledger": true
+    },
+    {
+      "killed_after_ack": 189,
+      "producer_still_sending_at_kill": true,
+      "acknowledged": 192,
+      "final_journal_line_complete": true,
+      "restart": "started",
+      "recovered_commits": 192,
+      "lost_acknowledged": 0,
+      "recovered_heads_match_ledger": true
+    },
+    {
+      "killed_after_ack": 113,
+      "producer_still_sending_at_kill": true,
+      "acknowledged": 119,
+      "final_journal_line_complete": true,
+      "restart": "started",
+      "recovered_commits": 119,
+      "lost_acknowledged": 0,
+      "recovered_heads_match_ledger": true
+    },
+    {
+      "killed_after_ack": 28,
+      "producer_still_sending_at_kill": true,
+      "acknowledged": 35,
+      "final_journal_line_complete": true,
+      "restart": "started",
+      "recovered_commits": 35,
+      "lost_acknowledged": 0,
+      "recovered_heads_match_ledger": true
+    },
+    {
+      "killed_after_ack": 134,
+      "producer_still_sending_at_kill": true,
+      "acknowledged": 142,
+      "final_journal_line_complete": true,
+      "restart": "started",
+      "recovered_commits": 142,
+      "lost_acknowledged": 0,
+      "recovered_heads_match_ledger": true
+    },
+    {
+      "killed_after_ack": 95,
+      "producer_still_sending_at_kill": true,
+      "acknowledged": 99,
+      "final_journal_line_complete": true,
+      "restart": "started",
+      "recovered_commits": 99,
+      "lost_acknowledged": 0,
+      "recovered_heads_match_ledger": true
+    },
+    {
+      "killed_after_ack": 8,
+      "producer_still_sending_at_kill": true,
+      "acknowledged": 11,
+      "final_journal_line_complete": true,
+      "restart": "started",
+      "recovered_commits": 11,
+      "lost_acknowledged": 0,
+      "recovered_heads_match_ledger": true
+    },
+    {
+      "killed_after_ack": 79,
+      "producer_still_sending_at_kill": true,
+      "acknowledged": 85,
+      "final_journal_line_complete": true,
+      "restart": "started",
+      "recovered_commits": 85,
+      "lost_acknowledged": 0,
+      "recovered_heads_match_ledger": true
+    },
+    {
+      "killed_after_ack": 158,
+      "producer_still_sending_at_kill": true,
+      "acknowledged": 163,
+      "final_journal_line_complete": true,
+      "restart": "started",
+      "recovered_commits": 163,
+      "lost_acknowledged": 0,
+      "recovered_heads_match_ledger": true
+    },
+    {
+      "killed_after_ack": 101,
+      "producer_still_sending_at_kill": true,
+      "acknowledged": 107,
+      "final_journal_line_complete": true,
+      "restart": "started",
+      "recovered_commits": 107,
+      "lost_acknowledged": 0,
+      "recovered_heads_match_ledger": true
+    },
+    {
+      "killed_after_ack": 44,
+      "producer_still_sending_at_kill": true,
+      "acknowledged": 48,
+      "final_journal_line_complete": true,
+      "restart": "started",
+      "recovered_commits": 49,
+      "lost_acknowledged": 0,
+      "recovered_heads_match_ledger": true
+    },
+    {
+      "killed_after_ack": 4,
+      "producer_still_sending_at_kill": true,
+      "acknowledged": 10,
+      "final_journal_line_complete": true,
+      "restart": "started",
+      "recovered_commits": 11,
+      "lost_acknowledged": 0,
+      "recovered_heads_match_ledger": true
+    }
+  ]
+}

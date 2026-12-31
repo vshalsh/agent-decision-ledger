@@ -1,0 +1,586 @@
+{
+  "experiment": "five_modes",
+  "environment": {
+    "cpu": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+    "logical_cpus": 2,
+    "os": "Ubuntu 24.04.5 LTS; Linux-6.18.44-fc-v5796-x86_64-with-glibc2.39",
+    "python": "3.13.18",
+    "commit": "adc2bb4f40e535c7dda84c123849542a5d0a081e",
+    "decision_ledger_tree": "18c6f135b5238d85d0d380b6db7d449718669fa6",
+    "decision_ledger_modified": false,
+    "bench_or_tests_modified": false
+  },
+  "checkpoint_entries": 200,
+  "older_checkpoint_entries": 150,
+  "original_entries": 264,
+  "checkpoint_head": "cc38f09e5da48665d4164dc03f66c77e642c72a573b8f45f4545f903d42dd7fc",
+  "original_head": "14d61bd13f4b0b416d11d0c2ea5ee1101165fcc1204387bb6388c494c0210282",
+  "custodian_committed_entries": [
+    150,
+    200
+  ],
+  "latest_unchanged_by_verification": true,
+  "modes": [
+    "chain_only",
+    "fixed_head",
+    "protected_unsigned_prefix",
+    "hmac_prefix",
+    "custodian_enforced"
+  ],
+  "scenarios": 13,
+  "reference_four_modes_differences": [],
+  "rows_not_matching_expectation": [],
+  "results": [
+    {
+      "scenario": "original_200",
+      "records": 200,
+      "expected": {
+        "chain_only": true,
+        "fixed_head": true,
+        "protected_unsigned_prefix": true,
+        "hmac_prefix": true,
+        "custodian_enforced": true
+      },
+      "observed": {
+        "chain_only": true,
+        "fixed_head": true,
+        "protected_unsigned_prefix": true,
+        "hmac_prefix": true,
+        "custodian_enforced": true
+      },
+      "match": true,
+      "chain_only": {
+        "accept": true,
+        "status": "verified"
+      },
+      "fixed_head": {
+        "accept": true,
+        "status": "verified"
+      },
+      "protected_unsigned_prefix": {
+        "accept": true
+      },
+      "hmac_prefix": {
+        "accept": true,
+        "status": "verified"
+      },
+      "custodian_enforced": {
+        "accept": true,
+        "rule": "verify_file",
+        "verify_file_ok": true,
+        "verify_file_reason": null,
+        "uncommitted_entries": 0
+      }
+    },
+    {
+      "scenario": "valid_extension_264",
+      "records": 264,
+      "expected": {
+        "chain_only": true,
+        "fixed_head": false,
+        "protected_unsigned_prefix": true,
+        "hmac_prefix": true,
+        "custodian_enforced": true
+      },
+      "observed": {
+        "chain_only": true,
+        "fixed_head": false,
+        "protected_unsigned_prefix": true,
+        "hmac_prefix": true,
+        "custodian_enforced": true
+      },
+      "match": true,
+      "chain_only": {
+        "accept": true,
+        "status": "verified"
+      },
+      "fixed_head": {
+        "accept": false,
+        "status": "expectation_failed"
+      },
+      "protected_unsigned_prefix": {
+        "accept": true
+      },
+      "hmac_prefix": {
+        "accept": true,
+        "status": "verified"
+      },
+      "custodian_enforced": {
+        "accept": true,
+        "rule": "verify_file",
+        "verify_file_ok": true,
+        "verify_file_reason": null,
+        "uncommitted_entries": 64
+      }
+    },
+    {
+      "scenario": "truncate_199",
+      "records": 199,
+      "expected": {
+        "chain_only": true,
+        "fixed_head": false,
+        "protected_unsigned_prefix": false,
+        "hmac_prefix": false,
+        "custodian_enforced": false
+      },
+      "observed": {
+        "chain_only": true,
+        "fixed_head": false,
+        "protected_unsigned_prefix": false,
+        "hmac_prefix": false,
+        "custodian_enforced": false
+      },
+      "match": true,
+      "chain_only": {
+        "accept": true,
+        "status": "verified"
+      },
+      "fixed_head": {
+        "accept": false,
+        "status": "expectation_failed"
+      },
+      "protected_unsigned_prefix": {
+        "accept": false
+      },
+      "hmac_prefix": {
+        "accept": false,
+        "status": "expectation_failed"
+      },
+      "custodian_enforced": {
+        "accept": false,
+        "rule": "verify_file",
+        "verify_file_ok": false,
+        "verify_file_reason": "behind_commitment",
+        "uncommitted_entries": 0
+      }
+    },
+    {
+      "scenario": "truncate_250",
+      "records": 250,
+      "expected": {
+        "chain_only": true,
+        "fixed_head": false,
+        "protected_unsigned_prefix": true,
+        "hmac_prefix": true,
+        "custodian_enforced": true
+      },
+      "observed": {
+        "chain_only": true,
+        "fixed_head": false,
+        "protected_unsigned_prefix": true,
+        "hmac_prefix": true,
+        "custodian_enforced": true
+      },
+      "match": true,
+      "chain_only": {
+        "accept": true,
+        "status": "verified"
+      },
+      "fixed_head": {
+        "accept": false,
+        "status": "expectation_failed"
+      },
+      "protected_unsigned_prefix": {
+        "accept": true
+      },
+      "hmac_prefix": {
+        "accept": true,
+        "status": "verified"
+      },
+      "custodian_enforced": {
+        "accept": true,
+        "rule": "verify_file",
+        "verify_file_ok": true,
+        "verify_file_reason": null,
+        "uncommitted_entries": 50
+      }
+    },
+    {
+      "scenario": "corrupt_entry_100",
+      "records": 264,
+      "expected": {
+        "chain_only": false,
+        "fixed_head": false,
+        "protected_unsigned_prefix": false,
+        "hmac_prefix": false,
+        "custodian_enforced": false
+      },
+      "observed": {
+        "chain_only": false,
+        "fixed_head": false,
+        "protected_unsigned_prefix": false,
+        "hmac_prefix": false,
+        "custodian_enforced": false
+      },
+      "match": true,
+      "chain_only": {
+        "accept": false,
+        "status": "tampered"
+      },
+      "fixed_head": {
+        "accept": false,
+        "status": "tampered"
+      },
+      "protected_unsigned_prefix": {
+        "accept": false
+      },
+      "hmac_prefix": {
+        "accept": false,
+        "status": "tampered"
+      },
+      "custodian_enforced": {
+        "accept": false,
+        "rule": "verify_file",
+        "verify_file_ok": false,
+        "verify_file_reason": "chain_broken",
+        "uncommitted_entries": 0
+      }
+    },
+    {
+      "scenario": "rewrite_from_100",
+      "records": 264,
+      "expected": {
+        "chain_only": true,
+        "fixed_head": false,
+        "protected_unsigned_prefix": false,
+        "hmac_prefix": false,
+        "custodian_enforced": false
+      },
+      "observed": {
+        "chain_only": true,
+        "fixed_head": false,
+        "protected_unsigned_prefix": false,
+        "hmac_prefix": false,
+        "custodian_enforced": false
+      },
+      "match": true,
+      "chain_only": {
+        "accept": true,
+        "status": "verified"
+      },
+      "fixed_head": {
+        "accept": false,
+        "status": "expectation_failed"
+      },
+      "protected_unsigned_prefix": {
+        "accept": false
+      },
+      "hmac_prefix": {
+        "accept": false,
+        "status": "expectation_failed"
+      },
+      "custodian_enforced": {
+        "accept": false,
+        "rule": "verify_file",
+        "verify_file_ok": false,
+        "verify_file_reason": "prefix_mismatch",
+        "uncommitted_entries": 64
+      }
+    },
+    {
+      "scenario": "rewrite_from_220",
+      "records": 264,
+      "expected": {
+        "chain_only": true,
+        "fixed_head": false,
+        "protected_unsigned_prefix": true,
+        "hmac_prefix": true,
+        "custodian_enforced": true
+      },
+      "observed": {
+        "chain_only": true,
+        "fixed_head": false,
+        "protected_unsigned_prefix": true,
+        "hmac_prefix": true,
+        "custodian_enforced": true
+      },
+      "match": true,
+      "chain_only": {
+        "accept": true,
+        "status": "verified"
+      },
+      "fixed_head": {
+        "accept": false,
+        "status": "expectation_failed"
+      },
+      "protected_unsigned_prefix": {
+        "accept": true
+      },
+      "hmac_prefix": {
+        "accept": true,
+        "status": "verified"
+      },
+      "custodian_enforced": {
+        "accept": true,
+        "rule": "verify_file",
+        "verify_file_ok": true,
+        "verify_file_reason": null,
+        "uncommitted_entries": 64
+      }
+    },
+    {
+      "scenario": "alter_checkpoint_count",
+      "records": 264,
+      "expected": {
+        "chain_only": true,
+        "fixed_head": false,
+        "protected_unsigned_prefix": true,
+        "hmac_prefix": false,
+        "custodian_enforced": false
+      },
+      "observed": {
+        "chain_only": true,
+        "fixed_head": false,
+        "protected_unsigned_prefix": true,
+        "hmac_prefix": false,
+        "custodian_enforced": false
+      },
+      "match": true,
+      "chain_only": {
+        "accept": true,
+        "status": "verified"
+      },
+      "fixed_head": {
+        "accept": false,
+        "status": "expectation_failed"
+      },
+      "protected_unsigned_prefix": {
+        "accept": true
+      },
+      "hmac_prefix": {
+        "accept": false,
+        "status": "checkpoint_invalid"
+      },
+      "custodian_enforced": {
+        "accept": false,
+        "rule": "check_checkpoint+prefix",
+        "authentic": false,
+        "fresh": false,
+        "prefix_ok": false,
+        "verify_file_ok": true,
+        "verify_file_reason": null,
+        "uncommitted_entries": 64
+      }
+    },
+    {
+      "scenario": "wrong_key",
+      "records": 264,
+      "expected": {
+        "chain_only": true,
+        "fixed_head": false,
+        "protected_unsigned_prefix": true,
+        "hmac_prefix": false,
+        "custodian_enforced": false
+      },
+      "observed": {
+        "chain_only": true,
+        "fixed_head": false,
+        "protected_unsigned_prefix": true,
+        "hmac_prefix": false,
+        "custodian_enforced": false
+      },
+      "match": true,
+      "chain_only": {
+        "accept": true,
+        "status": "verified"
+      },
+      "fixed_head": {
+        "accept": false,
+        "status": "expectation_failed"
+      },
+      "protected_unsigned_prefix": {
+        "accept": true
+      },
+      "hmac_prefix": {
+        "accept": false,
+        "status": "checkpoint_invalid"
+      },
+      "custodian_enforced": {
+        "accept": false,
+        "rule": "check_checkpoint+prefix",
+        "authentic": false,
+        "fresh": false,
+        "prefix_ok": false,
+        "verify_file_ok": true,
+        "verify_file_reason": null,
+        "uncommitted_entries": 64,
+        "note": "verifier has no key; row evaluated with a checkpoint MACed under the wrong key. With the genuine checkpoint instead, accept=True",
+        "accept_with_genuine_checkpoint": true
+      }
+    },
+    {
+      "scenario": "wrong_expected_id",
+      "records": 264,
+      "expected": {
+        "chain_only": true,
+        "fixed_head": false,
+        "protected_unsigned_prefix": false,
+        "hmac_prefix": false,
+        "custodian_enforced": false
+      },
+      "observed": {
+        "chain_only": true,
+        "fixed_head": false,
+        "protected_unsigned_prefix": false,
+        "hmac_prefix": false,
+        "custodian_enforced": false
+      },
+      "match": true,
+      "chain_only": {
+        "accept": true,
+        "status": "verified"
+      },
+      "fixed_head": {
+        "accept": false,
+        "status": "expectation_failed"
+      },
+      "protected_unsigned_prefix": {
+        "accept": false
+      },
+      "hmac_prefix": {
+        "accept": false,
+        "status": "checkpoint_invalid"
+      },
+      "custodian_enforced": {
+        "accept": false,
+        "rule": "check_checkpoint+prefix",
+        "refused": "unknown_ledger",
+        "verify_file_ok": false,
+        "verify_file_reason": "unknown_ledger",
+        "uncommitted_entries": 264
+      }
+    },
+    {
+      "scenario": "rewritten_history_forged_head",
+      "records": 264,
+      "expected": {
+        "chain_only": true,
+        "fixed_head": false,
+        "protected_unsigned_prefix": false,
+        "hmac_prefix": false,
+        "custodian_enforced": false
+      },
+      "observed": {
+        "chain_only": true,
+        "fixed_head": false,
+        "protected_unsigned_prefix": false,
+        "hmac_prefix": false,
+        "custodian_enforced": false
+      },
+      "match": true,
+      "chain_only": {
+        "accept": true,
+        "status": "verified"
+      },
+      "fixed_head": {
+        "accept": false,
+        "status": "expectation_failed"
+      },
+      "protected_unsigned_prefix": {
+        "accept": false
+      },
+      "hmac_prefix": {
+        "accept": false,
+        "status": "checkpoint_invalid"
+      },
+      "custodian_enforced": {
+        "accept": false,
+        "rule": "check_checkpoint+prefix",
+        "authentic": false,
+        "fresh": false,
+        "prefix_ok": false,
+        "verify_file_ok": false,
+        "verify_file_reason": "prefix_mismatch",
+        "uncommitted_entries": 64
+      }
+    },
+    {
+      "scenario": "truncate_150_replay_old_checkpoint",
+      "records": 150,
+      "expected": {
+        "chain_only": true,
+        "fixed_head": false,
+        "protected_unsigned_prefix": false,
+        "hmac_prefix": true,
+        "custodian_enforced": false
+      },
+      "observed": {
+        "chain_only": true,
+        "fixed_head": false,
+        "protected_unsigned_prefix": false,
+        "hmac_prefix": true,
+        "custodian_enforced": false
+      },
+      "match": true,
+      "chain_only": {
+        "accept": true,
+        "status": "verified"
+      },
+      "fixed_head": {
+        "accept": false,
+        "status": "expectation_failed"
+      },
+      "protected_unsigned_prefix": {
+        "accept": false
+      },
+      "hmac_prefix": {
+        "accept": true,
+        "status": "verified"
+      },
+      "custodian_enforced": {
+        "accept": false,
+        "rule": "check_checkpoint+prefix",
+        "authentic": true,
+        "fresh": false,
+        "prefix_ok": true,
+        "verify_file_ok": false,
+        "verify_file_reason": "behind_commitment",
+        "uncommitted_entries": 0
+      }
+    },
+    {
+      "scenario": "truncate_150_latest_checkpoint",
+      "records": 150,
+      "expected": {
+        "chain_only": true,
+        "fixed_head": false,
+        "protected_unsigned_prefix": false,
+        "hmac_prefix": false,
+        "custodian_enforced": false
+      },
+      "observed": {
+        "chain_only": true,
+        "fixed_head": false,
+        "protected_unsigned_prefix": false,
+        "hmac_prefix": false,
+        "custodian_enforced": false
+      },
+      "match": true,
+      "chain_only": {
+        "accept": true,
+        "status": "verified"
+      },
+      "fixed_head": {
+        "accept": false,
+        "status": "expectation_failed"
+      },
+      "protected_unsigned_prefix": {
+        "accept": false
+      },
+      "hmac_prefix": {
+        "accept": false,
+        "status": "expectation_failed"
+      },
+      "custodian_enforced": {
+        "accept": false,
+        "rule": "check_checkpoint+prefix",
+        "authentic": true,
+        "fresh": true,
+        "prefix_ok": false,
+        "verify_file_ok": false,
+        "verify_file_reason": "behind_commitment",
+        "uncommitted_entries": 0
+      }
+    }
+  ]
+}
