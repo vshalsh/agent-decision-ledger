@@ -444,9 +444,9 @@ reason, and a closing statement for each case.
 
 **The provenance it must carry.** Each refund proposal cites the ticket, order lookup and policy
 version that the model had been shown, by ledger sequence number and hash. One that lacks any of
-them is recorded, names what is missing, and is not sent to the gateway. Proposal, verdict, approval, execution call and result share a `call_id`.
-Every gateway answer, refusals included, is recorded as a statement with the gateway's serial
-number and HMAC. An approval carries a token bound to the exact action; an executed refund
+them is recorded, names what is missing, and is not sent to the gateway. Proposal, verdict,
+approval, execution call and result share a `call_id`. Every gateway answer, refusals included,
+is recorded as a statement with the gateway's serial number and HMAC. An approval carries a token bound to the exact action; an executed refund
 carries a receipt. A citation shows what was available to the model, not that it was used.
 
 **The verifier** is `reconcile` in `examples/governed_refunds/reconcile.py`: deterministic

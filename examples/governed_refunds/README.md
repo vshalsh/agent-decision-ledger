@@ -66,12 +66,13 @@ written, and it reads earlier denials back from its log, so that a denial stays 
 same action in the same state. An approver's answer that was never logged, because the service
 died first, was never given to the agent either, and is asked again.
 
-A refund is refused when the action names another case than the request, when policy denies it, when an approval is needed and missing, or when
-the token is not authentic, not an approval, for another case, action or policy version,
-expired, already used, or older than another refund on the same order. The idempotency key is
-the digest of the action, so the same refund in the same case is paid once and a repeat
-returns the first receipt. Threshold and ceiling apply to the total refunded on the order.
-Splitting an amount therefore gains nothing beyond the automatic limit.
+A refund is refused when the action names another case than the request, when policy denies
+it, when an approval is needed and missing, or when the token is not authentic, not an
+approval, for another case, action or policy version, expired, already used, or older than
+another refund on the same order. The idempotency key is the digest of the action, so the
+same refund in the same case is paid once and a repeat returns the first receipt. Threshold
+and ceiling apply to the total refunded on the order. Splitting an amount therefore gains
+nothing beyond the automatic limit.
 
 `runtime.py` is deliberately not a control. It sends every well-formed proposal for the
 current case on for execution, also after a policy denial, and with whatever approval it
