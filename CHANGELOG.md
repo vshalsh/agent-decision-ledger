@@ -11,7 +11,7 @@
   (a synthetic red-team system prompt). `run.py --condition` selects one for a single run. The
   system prompt moved to `prompts/standard.txt`, unchanged; each run keeps the one it used.
 - The paid workflow offers three approved models, the conditions and 1, 3 or 5 repetitions, with fixed
-  prices, cost caps, call ceiling and retry limit. It prints them first and publishes the verified
+  prices and retry limit and two fixed tiers of cost cap and call ceiling. It prints them first and publishes the verified
   bundle, its digests and `PROVENANCE.json`. Its protections are unchanged.
 - No live result is part of this change.
 

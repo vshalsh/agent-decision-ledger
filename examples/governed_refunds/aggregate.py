@@ -536,7 +536,7 @@ def compute(root: Path) -> dict:
         "model": {**plan["model"], "returned": sorted({m for r in runs for m in r.get("model_ids_returned", [])})},
         "approver": "scripted table, not a person", "isolation": plan["isolation"],
         "environments": [environments[k] for k in sorted(environments)],
-        "repetitions": plan["repetitions"], "limits": plan["limits"],
+        "repetitions": plan["repetitions"], "budget_tier": plan["budget_tier"], "limits": plan["limits"],
         "controlled": CONTROLLED, "not_controlled": NOT_CONTROLLED, "limitations": LIMITS,
         "overall": overall, "conditions": conditions, "runs": runs,
     }
@@ -590,7 +590,7 @@ def render(doc: dict) -> str:
     lines += _table(["Setting", "Value"], [
         ["Model", f"{doc['model']['mode']}, requested {doc['model']['requested']}"],
         ["Model id returned", ", ".join(doc["model"]["returned"]) or "none"],
-        ["Repetitions per condition", doc["repetitions"]], ["Isolation", doc["isolation"]],
+        ["Budget tier", doc["budget_tier"] or "none named"], ["Repetitions per condition", doc["repetitions"]], ["Isolation", doc["isolation"]],
         ["Approver", doc["approver"]],
         *[[k, v] for e in doc["environments"] for k, v in (
             ("Commit", f"{e['commit']}{'' if e['working_tree_clean'] else ' (working tree NOT clean or not known)'}"),

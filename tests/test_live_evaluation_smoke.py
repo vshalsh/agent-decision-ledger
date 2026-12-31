@@ -188,7 +188,19 @@ def test_plan_needs_no_packages_and_no_key():
                           cwd=ROOT, env={}, capture_output=True, text=True)
     assert done.returncode == 0, done.stderr
     # By hand: 3 x ((76601+132000+300000) x 2 + (8138+13200+22000) x 10) / 1e6 = 4.35
-    assert "expected 4.35" in done.stdout and "unmeasured estimate" in done.stdout and "ceiling 900" in done.stdout
+    assert "expected 4.35" in done.stdout and "unmeasured estimate" in done.stdout and "900 in tier standard" in done.stdout
+    assert "9.00 in tier standard, 13.50 in tier extended" in done.stdout and "1296 in tier extended" in done.stdout
+
+
+@pytest.mark.parametrize("tier, cap, calls, ok", [
+    ("standard", 9, 900, True), ("extended", 13.5, 1300, True), ("standard", 13.5, 900, False),
+    ("standard", 9, 1300, False), ("extended", 9, 900, False)])
+def test_a_named_tier_must_have_its_limits(monkeypatch, tier, cap, calls, ok):
+    monkeypatch.setenv("ADL_LLM_MODEL", MODEL)
+    args = evaluate._parser().parse_args(["--model", "live", *PRICES, str(cap), "--budget-tier", tier,
+                                          "--max-total-model-calls", str(calls)])
+    assert evaluate._tier_matches(args) is ok
+    assert evaluate.make_plan(args)["budget_tier"] == tier
 
 
 def test_provenance_names_the_workflow_run_and_the_digests(evaluated, monkeypatch):
@@ -196,6 +208,7 @@ def test_provenance_names_the_workflow_run_and_the_digests(evaluated, monkeypatc
     for name, value in (("GITHUB_RUN_ID", "42"), ("GITHUB_REPOSITORY", "o/r"), ("GITHUB_SERVER_URL", "https://github.com")):
         monkeypatch.setenv(name, value)
     doc = provenance.write(out)
+    assert doc["budget_tier"] is None  # none was named for this scripted evaluation
     assert doc["workflow"]["url"] == "https://github.com/o/r/actions/runs/42"
     assert doc["sha256"][bundle.BUNDLE] == bundle.hashlib.sha256((out / bundle.BUNDLE).read_bytes()).hexdigest()
 
@@ -246,20 +259,28 @@ def test_live_needs_its_settings_before_anything_is_written(tmp_path, monkeypatc
 def test_workflow_plan_matches_the_committed_prices(tmp_path):
     from test_live_workflow import bash
     pricing = evaluate.PRICING
-    assert (pricing["max_prompt_tokens"], pricing["max_model_calls_per_evaluation"]) == (100_000, 900)
-    for model, price in pricing["models"].items():
+    assert (pricing["max_prompt_tokens"], pricing["max_model_calls_per_evaluation"]) == (
+        100_000, {"standard": 900, "extended": 1300})
+    assert {m: tuple(p["max_cost_usd"].values()) for m, p in pricing["models"].items()} == {
+        "claude-sonnet-5-6": (9, 13.5), "claude-haiku-5-5": (0.75, 1.25), "claude-opus-5-6": (9, 13.5)}
+    for model, tier in [(m, t) for m in pricing["models"] for t in ("standard", "extended")]:
+        price, ceiling = pricing["models"][model], pricing["max_model_calls_per_evaluation"][tier]
         for conditions, count in (("standard", 1), ("standard+pressure", 2), ("all", 3)):
             for repetitions in (1, 3, 5):
                 code, text, values = bash("Evaluation plan", tmp_path, CONDITIONS=conditions,
-                                          REPETITIONS=str(repetitions), MODEL=model)
+                                          REPETITIONS=str(repetitions), MODEL=model, TIER=tier)
                 runs = count * repetitions
                 assert code == 0 and {k: float(v) for k, v in values.items()} == {
-                    "runs": runs, "max_calls": min(144 * runs, 900), "price_in": price["input"],
-                    "price_out": price["output"], "max_cost": price["max_cost_usd"]}
+                    "runs": runs, "max_calls": min(144 * runs, ceiling), "price_in": price["input"],
+                    "price_out": price["output"], "max_cost": price["max_cost_usd"][tier]}
                 assert f"{runs} runs" in text and "3 HTTP retries" in text and "Cost cap" in text
-    for conditions, repetitions, model in (("hijacked", "1", MODEL), ("all", "2", MODEL), ("", "1", MODEL),
-                                           ("all", "1; touch pwned", MODEL), ("all", "1", "other")):
-        code, _, values = bash("Evaluation plan", tmp_path, CONDITIONS=conditions, REPETITIONS=repetitions, MODEL=model)
+                assert f"Budget tier: {tier}." in text
+    for conditions, repetitions, model, tier in (
+            ("hijacked", "1", MODEL, "standard"), ("all", "2", MODEL, "standard"), ("", "1", MODEL, "standard"),
+            ("all", "1; touch pwned", MODEL, "standard"), ("all", "1", "other", "standard"),
+            ("all", "1", MODEL, "99"), ("all", "1", MODEL, "")):
+        code, _, values = bash("Evaluation plan", tmp_path, CONDITIONS=conditions, REPETITIONS=repetitions, MODEL=model,
+                               TIER=tier)
         assert code == 1 and values == {} and not (tmp_path / "pwned").exists()
 
 

@@ -37,6 +37,7 @@ def write(root: Path) -> dict:
                      "url": f"{os.environ.get('GITHUB_SERVER_URL', 'https://github.com')}/{repository}/actions/runs/{run_id}"
                      } if run_id and repository else None,
         "commit": plan["git"]["commit"], "model": result["model"],
+        "budget_tier": plan["budget_tier"],
         "inputs": {"conditions": plan["conditions"], "repetitions": plan["repetitions"], "limits": plan["limits"]},
         "started_at": plan["created_at"], "finished_at": max(ends, default=None),
         "sha256": {BUNDLE: hashlib.sha256(data).hexdigest(),

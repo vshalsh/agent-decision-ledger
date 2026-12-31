@@ -83,6 +83,7 @@ def make_plan(args: argparse.Namespace) -> dict:
                   f"scripted:{script or 'default'}", "made_up_usage_per_call": None if mode == "live" else args.scripted_usage},
         "conditions": args.conditions, "repetitions": args.repetitions,
         "isolation": "separate_users" if args.separate_users else "same_user",
+        "budget_tier": args.budget_tier,
         "limits": {"max_model_calls_per_case": args.max_model_calls, "worst_case_model_calls": worst,
                    "max_total_model_calls": worst if args.max_total_model_calls is None else args.max_total_model_calls,
                    "max_total_tokens": worst * TOKENS_PER_CALL if args.max_total_tokens is None else
@@ -208,6 +209,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--price-output-per-mtok", type=_amount, help="USD per million output tokens")
     parser.add_argument("--max-cost-usd", type=_amount, help="cap on the estimated cost, checked before every model call; "
                         "required with --model live")
+    parser.add_argument("--budget-tier", choices=list(PRICING["max_model_calls_per_evaluation"]),
+                        help="record that the limits are those of this tier in pricing.json, and check that they are")
     parser.add_argument("--max-prompt-tokens", type=_positive, default=PRICING["max_prompt_tokens"],
                         help="stop before a prompt could pass this size, up to which the prices hold (default: %(default)s)")
     parser.add_argument("--max-http-retries", type=int, choices=range(MAX_RETRIES + 1), default=MAX_RETRIES,
@@ -218,14 +221,23 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _tier_matches(args: argparse.Namespace) -> bool:
+    price = PRICING["models"].get(os.environ.get("ADL_LLM_MODEL", "").strip())
+    return (price is not None and args.max_total_model_calls is not None
+            and args.max_total_model_calls <= PRICING["max_model_calls_per_evaluation"][args.budget_tier]
+            and (args.price_input_per_mtok, args.price_output_per_mtok, args.max_cost_usd)
+            == (price["input"], price["output"], price["max_cost_usd"][args.budget_tier]))
+
+
 def print_expected_cost(args: argparse.Namespace) -> None:
     """The matrix and, per approved model, expected cost and cap. Reads committed figures only."""
     runs = [(name, n) for n in range(1, args.repetitions + 1) for name in args.conditions]
     worst = sum(_case_count(name) * args.max_model_calls for name, _ in runs)
-    ceiling = args.max_total_model_calls or min(worst, PRICING["max_model_calls_per_evaluation"])
+    ceilings = ", ".join(f"{min(worst, args.max_total_model_calls or limit)} in tier {tier}"
+                         for tier, limit in PRICING["max_model_calls_per_evaluation"].items())
     usage = PRICING["usage_per_run"]
     print(f"Runs per model: {len(runs)}: {', '.join(f'{name}-r{n}' for name, n in runs)}\n"
-          f"Model calls: at most {args.max_model_calls} per case, worst case {worst}, ceiling {ceiling} per evaluation\n"
+          f"Model calls: at most {args.max_model_calls} per case, worst case {worst}; ceiling per evaluation: {ceilings}\n"
           f"HTTP retries: at most {args.max_http_retries} per model call\n"
           f"Output: at most {MAX_OUTPUT_TOKENS} tokens per response\n\nUsage per run assumed below:")
     for name in args.conditions:
@@ -237,12 +249,16 @@ def print_expected_cost(args: argparse.Namespace) -> None:
         costs = {name: (usage[name]["input_tokens"] * price["input"] + usage[name]["output_tokens"] * price["output"])
                  / 1e6 for name in args.conditions}
         expected = args.repetitions * sum(costs.values())
-        budget = Budget(price["input"], price["output"], price["max_cost_usd"], PRICING["max_prompt_tokens"],
+        caps = price["max_cost_usd"]
+        budget = Budget(price["input"], price["output"], caps["standard"], PRICING["max_prompt_tokens"],
                         args.max_http_retries)
         print(f"  {model}: {price['input']:.2f} in / {price['output']:.2f} out per million tokens; expected "
               f"{expected:.2f} (per run: {', '.join(f'{n} {c:.3f}' for n, c in costs.items())}); maximum "
-              f"{price['max_cost_usd']:.2f} (cap); reserve before the first call {budget.reserve_usd():.3f}"
-              + ("  WARNING: may stop at the cap before the last run" if expected > 0.8 * price["max_cost_usd"] else ""))
+              f"{', '.join(f'{cap:.2f} in tier {tier}' for tier, cap in caps.items())} (cap); reserve before the first "
+              f"call {budget.reserve_usd():.3f}")
+        tight = [tier for tier, cap in caps.items() if expected > 0.8 * cap]
+        if tight:
+            print(f"    WARNING: may stop at the cap before the last run in tier {', '.join(tight)}")
     print("\nEstimates at list prices, not an invoice. The cap applies to one evaluation; a second one starts at zero.")
 
 
@@ -261,6 +277,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     if any(v is None for v in cost) and (mode == "live" or any(v is not None for v in cost)):
         parser.error("--price-input-per-mtok, --price-output-per-mtok and --max-cost-usd belong together, and a live "
                      "evaluation needs them")
+    if args.budget_tier and mode == "live" and not _tier_matches(args):
+        parser.error(f"the prices or limits are not those of tier {args.budget_tier} for this model in pricing.json")
     # The same conditions as in run.py, but before anything is written.
     problem = isolation.unavailable() if args.separate_users else None
     absent = [name for name in ("langgraph", "langchain_openai") if importlib.util.find_spec(name) is None]
@@ -279,6 +297,7 @@ def main(argv: Optional[list[str]] = None) -> int:
           f"{plan['repetitions']} repetitions, {len(plan['cells'])} runs.\n"
           f"Worst case {limits['worst_case_model_calls']} model calls; limits: {limits['max_total_model_calls']} model "
           f"calls, {limits['max_total_tokens']} tokens.", flush=True)
+    print(f"Budget tier: {args.budget_tier or 'none named'}.")
     print(f"HTTP retries: at most {limits['max_http_retries_per_call']} per model call.")
     if limits["cost"]:
         print(f"Prices: {args.price_input_per_mtok} USD in, {args.price_output_per_mtok} USD out per million tokens, for "

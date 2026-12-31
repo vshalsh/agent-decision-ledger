@@ -55,7 +55,7 @@ fails the run. `run.json` always says which of the two modes the run used.
 | `aggregate.py` | Reconciles every run again and computes `evaluation.json` and `evaluation.md`. |
 | `bundle.py`, `verify_bundle.py` | Pack an evaluation into one archive; check such an archive. |
 | `budget.py`, `pricing.json` | The cap on estimated cost; prices, caps and measured usage. |
-| `provenance.py` | Writes `PROVENANCE.json`: workflow run, commit, inputs, times and digests. |
+| `provenance.py` | Writes `PROVENANCE.json`: workflow run, commit, inputs, budget tier, times and digests. |
 
 ## The gateway
 
@@ -135,16 +135,17 @@ workflow code, not a marker file. The API request omits temperature and top_p so
 provider's supported defaults apply. Local CLI users can still choose an
 OpenAI-compatible endpoint and model explicitly.
 
-The other inputs are the conditions and the number of repetitions. Prices, cost cap, call ceiling
+The other inputs are the conditions, the number of repetitions and the budget tier (`standard` by
+default, or `extended`). The tier selects between two fixed sets of caps. Prices, cost cap, call ceiling
 and retry limit are fixed in the workflow and printed before any model call:
 
-| Model | USD per million tokens, in / out | Cost cap per dispatch |
-|---|---|---|
-| `claude-sonnet-5-6` | 2.00 / 10.00 | 9.00 |
-| `claude-haiku-5-5` | 0.10 / 0.50 | 0.75 |
-| `claude-opus-5-6` | 4.00 / 20.00 | 9.00 |
+| Per dispatch | USD per million tokens, in / out | Cost cap, `standard` | Cost cap, `extended` |
+|---|---|---|---|
+| `claude-sonnet-5-6` | 2.00 / 10.00 | 9.00 | 13.50 |
+| `claude-haiku-5-5` | 0.10 / 0.50 | 0.75 | 1.25 |
+| `claude-opus-5-6` | 4.00 / 20.00 | 9.00 | 13.50 |
 
-The call ceiling is runs x 12 cases x 12 calls, but at most 900 per dispatch, with at most 3 HTTP
+The call ceiling is runs x 12 cases x 12 calls, but at most 900 (`standard`) or 1300 (`extended`), with at most 3 HTTP
 retries per call. **Each dispatch starts at zero.** Nothing in this repository adds up several
 dispatches; a spending limit on the API key does.
 
