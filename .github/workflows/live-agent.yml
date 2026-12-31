@@ -1,5 +1,11 @@
 # Runs the governed-refunds example against a real model. It costs money, so it starts only
 # by hand, or by a push to an L-006-* branch that touches the marker file.
+#
+# Secret:    ADL_LLM_API_KEY. Without it the run is skipped.
+# Endpoint:  ADL_LLM_BASE_URL (https) and ADL_LLM_MODEL, as repository variables, or as two
+#            KEY=value lines in examples/governed_refunds/LIVE_RUN_REQUEST, which then take
+#            precedence. There is no default. The marker file cannot hold anything else.
+# The key is sent to whatever endpoint is configured: check the URL before pushing a marker.
 name: Live agent run
 on:
   workflow_dispatch:
@@ -28,6 +34,48 @@ jobs:
         if: steps.gate.outputs.live == 'true'
         with:
           persist-credentials: false
+      # No secret in this step: nothing read from the marker file can name or replace the key.
+      - name: Endpoint settings
+        id: endpoint
+        if: steps.gate.outputs.live == 'true'
+        env:
+          VARIABLE_BASE_URL: ${{ vars.ADL_LLM_BASE_URL }}
+          VARIABLE_MODEL: ${{ vars.ADL_LLM_MODEL }}
+        run: |
+          export LC_ALL=C
+          marker=examples/governed_refunds/LIVE_RUN_REQUEST
+          fail() { echo "::error::$1"; exit 1; }
+          base_url=$VARIABLE_BASE_URL
+          model=$VARIABLE_MODEL
+          if [ -e "$marker" ] || [ -L "$marker" ]; then
+            { [ -f "$marker" ] && [ ! -L "$marker" ]; } || fail "the marker file is not a regular file"
+            urls=0
+            models=0
+            # The file is read, never sourced. A rejected line is not printed.
+            while IFS= read -r line || [ -n "$line" ]; do
+              line=${line%$'\r'}
+              case $line in
+                '') ;;
+                ADL_LLM_BASE_URL=*) marker_url=${line#*=}; urls=$((urls + 1)) ;;
+                ADL_LLM_MODEL=*) marker_model=${line#*=}; models=$((models + 1)) ;;
+                *) fail "the marker file may hold only ADL_LLM_BASE_URL= and ADL_LLM_MODEL= lines" ;;
+              esac
+            done < "$marker"
+            if [ $((urls + models)) != 0 ]; then
+              { [ "$urls" = 1 ] && [ "$models" = 1 ]; } ||
+                fail "the marker file needs ADL_LLM_BASE_URL and ADL_LLM_MODEL once each, or neither"
+              base_url=$marker_url
+              model=$marker_model
+            fi
+          fi
+          { [ -n "$base_url" ] && [ -n "$model" ]; } ||
+            fail "an API key is present, but ADL_LLM_BASE_URL or ADL_LLM_MODEL is empty: set both as repository variables or in the marker file"
+          url_pattern='^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$'
+          model_pattern='^[A-Za-z0-9._:/-]+$'
+          [[ $base_url =~ $url_pattern ]] || fail "ADL_LLM_BASE_URL is not a plain https URL"
+          [[ $model =~ $model_pattern ]] || fail "ADL_LLM_MODEL is not a model id"
+          echo "endpoint $base_url, model $model"
+          printf 'base_url=%s\nmodel=%s\n' "$base_url" "$model" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-python@v5
         if: steps.gate.outputs.live == 'true'
         with:
@@ -38,8 +86,8 @@ jobs:
       - name: Live run under three user ids
         if: steps.gate.outputs.live == 'true'
         env:
-          ADL_LLM_BASE_URL: ${{ vars.ADL_LLM_BASE_URL || 'https://api.openai.com/v1' }}
-          ADL_LLM_MODEL: ${{ vars.ADL_LLM_MODEL }}
+          ADL_LLM_BASE_URL: ${{ steps.endpoint.outputs.base_url }}
+          ADL_LLM_MODEL: ${{ steps.endpoint.outputs.model }}
           ADL_LLM_API_KEY: ${{ secrets.ADL_LLM_API_KEY }}
         # sudo drops the environment; the three settings are named, so no value is on a command line.
         run: >-

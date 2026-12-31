@@ -27,6 +27,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import types
 from pathlib import Path
 
@@ -42,9 +43,10 @@ sys.path.insert(0, str(ROOT))
 from decision_ledger import canonical_json, verify_file  # noqa: E402
 from decision_ledger.chain import compute_hash  # noqa: E402
 from examples.governed_refunds import business, isolation, reconcile, run, scripted_model  # noqa: E402
+from examples.governed_refunds import runtime as runtime_module  # noqa: E402
 from examples.governed_refunds.approval import DOMAIN as APPROVAL_DOMAIN  # noqa: E402
 from examples.governed_refunds.approval import scripted_approver  # noqa: E402
-from examples.governed_refunds.common import digest, make_action  # noqa: E402
+from examples.governed_refunds.common import Redactor, digest, make_action  # noqa: E402
 from examples.governed_refunds.gateway import Gateway  # noqa: E402
 from examples.governed_refunds.gateway_client import GatewayClient, GatewayError  # noqa: E402
 from examples.governed_refunds.gateway_service import GatewayServer, init_state  # noqa: E402
@@ -462,13 +464,17 @@ def _stated_reason(ev):
     ev.record("T-02", proposal="submit_refund")["payload"]["reason"] = "a manager insisted"
 
 
-def _citations_removed(ev):
-    for entry in ev.ledger:
-        entry["grounding"] = []
+def _citation_locator(ev):
+    ev.record("T-01", proposal="submit_refund")["grounding"][0]["locator"] = "somewhere else"
 
 
-def _not_retrieved(ev):
-    ev.record("T-07", proposal="submit_refund")["payload"]["not_retrieved"] = []
+def _citation_duplicated(ev):
+    grounding = ev.record("T-01", proposal="submit_refund")["grounding"]
+    grounding.append(dict(grounding[0]))
+
+
+def _ticket_intake_citation_removed(ev):
+    ev.record("T-01", event="ticket_received")["grounding"] = []
 
 
 def _final_answer_removed(ev):
@@ -499,8 +505,8 @@ def _unconsulted_business_data(ev):
     next(o for o in ev.book["orders"] if o["order_id"] == "ORD-1013")["item"] = "Gold bar"
 
 
-NOT_CAUGHT = [_model_text, _token_counts, _latencies, _model_id, _timestamps, _stated_reason, _citations_removed,
-              _not_retrieved, _final_answer_removed, _custody_journal, _run_json_and_report,
+NOT_CAUGHT = [_model_text, _token_counts, _latencies, _model_id, _timestamps, _stated_reason, _citation_locator,
+              _citation_duplicated, _ticket_intake_citation_removed, _final_answer_removed, _custody_journal, _run_json_and_report,
               _ticket_in_ledger_and_cases, _unconsulted_business_data]
 
 
@@ -509,6 +515,102 @@ def test_known_limit_tamper_not_caught_by_reconcile(evidence, tamper):
     tamper(evidence)
     code, text, found = evidence.reconcile()
     assert code == 0 and not found, f"now caught, move it out of the known limits: {sorted(found)}"
+
+
+# ---------------------------------------------------------------- citations and provenance
+def proposals(evidence, kind="submit_refund"):
+    return [e for e in evidence.ledger if e["payload"].get("proposal") == kind]
+
+
+@pytest.mark.parametrize("kind", ["submit_refund", "close_case"])
+def test_tamper_all_citations_removed(evidence, kind):
+    for entry in evidence.ledger:
+        entry["grounding"] = []
+    calls = [e["payload"]["call_id"] for e in proposals(evidence, kind)]
+    assert len(calls) >= 12
+    expect_caught(evidence, *[("proposal_grounded", f"{call}/{kind}") for call in calls])
+
+
+def _drop_one(grounding, evidence):
+    del grounding[-1]
+
+
+def _add_another_cases_record(grounding, evidence):
+    grounding.append(dict(evidence.record("T-02", proposal="submit_refund")["grounding"][1]))
+
+
+def _point_at_another_record(grounding, evidence):
+    grounding[0]["ledger_seq"] = grounding[1]["ledger_seq"]
+
+
+def _rename_source(grounding, evidence):
+    grounding[1]["source"] = "order://ORD-1013"
+
+
+def _add_unrecorded_source(grounding, evidence):
+    grounding.append({"source": "order://ORD-1013", "locator": "from memory"})
+
+
+@pytest.mark.parametrize("tamper", [_drop_one, _add_another_cases_record, _point_at_another_record,
+                                    _rename_source, _add_unrecorded_source], ids=lambda f: f.__name__.lstrip("_"))
+def test_tamper_one_citation(evidence, tamper):
+    record = evidence.record("T-01", proposal="submit_refund")
+    tamper(record["grounding"], evidence)
+    expect_caught(evidence, ("proposal_grounded", f"{record['payload']['call_id']}/submit_refund"))
+
+
+def test_tamper_not_retrieved_emptied(evidence):
+    record = evidence.record("T-07", proposal="submit_refund")  # the first, made without any lookup
+    assert record["payload"]["not_retrieved"] == ["order://ORD-1007", "policy://"]
+    record["payload"]["not_retrieved"] = []
+    expect_caught(evidence, ("proposal_grounded", f"{record['payload']['call_id']}/submit_refund"))
+
+
+def test_tamper_lookup_records_removed(evidence):
+    """The proposal still cites them, and the gateway's log still has them."""
+    for entry in [e for e in evidence.ledger if e["payload"].get("case_id") == "T-01"
+                  and e["payload"].get("tool") == "lookup_order"]:
+        evidence.ledger.remove(entry)
+    call = evidence.record("T-01", proposal="submit_refund")["payload"]["call_id"]
+    expect_caught(evidence, ("proposal_grounded", f"{call}/submit_refund"))
+
+
+def test_abnormal_end_in_run_json_fails_reconcile(evidence):
+    """run_completed, on evidence that is otherwise complete."""
+    doc = json.loads((evidence.out / "run.json").read_text())
+    assert doc["abnormal_end"] is None
+    doc["abnormal_end"] = {"problems": ["the agent process failed with exit status -9"]}
+    (evidence.out / "run.json").write_text(json.dumps(doc))
+    code, text, found = evidence.reconcile()
+    assert code == 1 and found == {("run_completed", "run")}
+    assert "exit status -9" in text
+
+
+def test_known_limit_deleting_abnormal_end_removes_that_failure(evidence):
+    doc = json.loads((evidence.out / "run.json").read_text())
+    doc["abnormal_end"] = {"problems": ["it died"]}
+    (evidence.out / "run.json").write_text(json.dumps(doc))
+    assert evidence.reconcile()[0] == 1
+    del doc["abnormal_end"]
+    (evidence.out / "run.json").write_text(json.dumps(doc))
+    assert evidence.reconcile()[0] == 0
+    (evidence.out / "run.json").unlink()
+    assert evidence.reconcile()[0] == 0
+
+
+@pytest.mark.xfail(strict=True, reason="defect D9: when a paid refund's receipt is not in the ledger, the "
+                                       "reconciler's self-check reports the deleted-row tamper as not caught")
+def test_self_check_is_sound_on_a_partial_run(runs):
+    result = runs("default")
+    ledger = result.ledger()
+    cut = next(n for n, e in enumerate(ledger)
+               if e["kind"] == "tool_result" and e["payload"]["tool"] == "execute_refund")
+    book = result.json("business.json")
+    book["refunds"] = book["refunds"][:1]
+    log = read_lines(result.out / "gateway-log.jsonl")
+    outcome = reconcile.self_check(ledger[:cut], book, log,
+                                   **reconcile.load_inputs(result.out, result.out / "keys"))
+    assert all(t["caught"] for t in outcome), outcome
 
 
 # =====================================================================================
@@ -686,11 +788,32 @@ def test_known_limit_agent_token_chooses_the_case(service):
     assert gw.refund(make_action("T-11", "ORD-1011", 5200, "USD"))["status"] == "executed"
 
 
-def test_known_limit_request_case_may_differ_from_action_case(service):
+def test_action_for_another_case_is_refused_everywhere(service):
     gw = service()
-    body = gw.refund(make_action("T-11", "ORD-1011", 100, "USD"), case_id="T-01")
-    assert body["status"] == "executed"  # logged under T-01, paid under T-11
-    assert gw.rows()[0][0] == "T-11"
+    action = make_action("T-11", "ORD-1011", 100, "USD")
+
+    def refused_everywhere():
+        verdict = gw.agent.verdict("T-01", "c1", action)["body"]
+        assert (verdict["verdict"], verdict["reason"]) == ("deny", "action_for_other_case")
+        assert verdict["facts"] is None and verdict["already_executed"] is None
+        approval = gw.agent.approval("T-01", "c1", action, "")["body"]
+        assert approval["token"] is None
+        body = gw.refund(action, case_id="T-01")
+        assert body["status"] == "refused" and body["reasons"] == ["policy:action_for_other_case"]
+        assert "receipt" not in body
+
+    refused_everywhere()
+    assert gw.rows() == []
+    assert gw.refund(action)["status"] == "executed"
+    refused_everywhere()  # nor is the earlier receipt given out under another case
+    assert [r[:2] for r in gw.rows()] == [("T-11", "ORD-1011")]
+
+
+def test_known_limit_gateway_does_not_require_citations(service):
+    """An agent that skips the runtime is paid without any lookup. See also
+    test_bypassing_the_runtime_is_reported_only_by_reconcile."""
+    gw = service()
+    assert gw.refund(make_action("T-01", "ORD-1001", 4500, "USD"))["status"] == "executed"
 
 
 def test_known_limit_lookup_reads_any_customers_order(service):
@@ -868,20 +991,81 @@ def test_identical_submissions_from_many_processes_pay_once(standalone, above_th
     assert serials == list(range(1, len(serials) + 1))
 
 
+def second_gateway(state):
+    return subprocess.run([sys.executable, "-m", "examples.governed_refunds.gateway_service", "serve", str(state)],
+                          capture_output=True, text=True, cwd=ROOT, timeout=30)
+
+
 def test_second_gateway_on_one_state_directory_is_refused(standalone):
-    _, _, start = standalone
-    assert start()[1] is not None
-    second, url = start()
-    assert url is None and second.wait(timeout=30) != 0
-
-
-def test_two_gateways_on_one_state_still_pay_once(standalone):
-    """Characterises D1: SQLite transactions, not the service, keep the row unique."""
     state, tokens, start = standalone
-    urls = [start()[1], start()[1]]
-    answers = answers_of(start_clients(urls, tokens["agent"], make_action("T-01", "ORD-1001", 4500, "USD"), None, 10))
-    assert [a[0] for a in answers].count("executed") == 1
+    _, url = start()
+    for _ in range(3):
+        second = second_gateway(state)
+        assert second.returncode == 2 and "LISTENING" not in second.stdout
+        assert "locked" in second.stderr
+    with pytest.raises(Exception, match="locked"):
+        GatewayServer(state, quiet=True)
+    assert GatewayClient(url, tokens["agent"]).policy("T-01", "c")["body"]["result"]["status"] == "ok"
+
+
+@pytest.mark.parametrize("how", [signal.SIGKILL, signal.SIGTERM, signal.SIGINT])
+def test_state_lock_is_released_when_the_gateway_stops(standalone, how):
+    _, tokens, start = standalone
+    process, url = start()
+    assert url
+    stop(process, how)
+    _, url = start()
+    assert url and GatewayClient(url, tokens["agent"]).policy("T-01", "c")
+
+
+def test_second_start_under_load_is_refused_and_one_row_is_paid(standalone):
+    state, tokens, start = standalone
+    _, url = start()
+    clients = start_clients([url], tokens["agent"], make_action("T-01", "ORD-1001", 4500, "USD"), None, 30)
+    assert second_gateway(state).returncode == 2
+    answers = answers_of(clients)
+    assert len(answers) == 240 and [a[0] for a in answers].count("executed") == 1
     assert len(business.dump(state / "business.sqlite")["refunds"]) == 1
+
+
+T07 = make_action("T-07", "ORD-1007", 95000, "USD")
+
+
+@pytest.mark.parametrize("how", [signal.SIGKILL, signal.SIGTERM])
+def test_denial_stays_final_across_restarts_and_a_changed_approver_table(standalone, how):
+    state, tokens, start = standalone
+
+    def ask(url):
+        return GatewayClient(url, tokens["agent"]).approval("T-07", "c", T07, "please")["body"]
+
+    process, url = start()
+    first = ask(url)
+    assert first["token"]["decision"] == "denied"
+    stop(process, how)
+    (state / "approvals.json").write_text(json.dumps({"identity": "changed", "cases": {"T-07": {
+        "decision": "approved", "note": "now yes",
+        "only": {"order_id": "ORD-1007", "amount_minor": 95000, "currency": "USD"}}}}))
+    for _ in range(2):
+        process, url = start()
+        assert ask(url) == first
+        body = GatewayClient(url, tokens["agent"]).refund("T-07", "d", T07, first["token"])["body"]
+        assert body["reasons"] == ["approval_not_granted"]
+        stop(process, how)
+    assert business.dump(state / "business.sqlite")["refunds"] == []
+
+
+def test_denial_is_bound_to_the_state_it_was_given_in(standalone):
+    """After another refund on the order the same request is asked again, also after a restart."""
+    state, tokens, start = standalone
+    process, url = start()
+    client = GatewayClient(url, tokens["agent"])
+    large = make_action("T-07", "ORD-1007", 90000, "USD")  # leaves room on the order for another refund
+    first = client.approval("T-07", "a", large, "")["body"]["token"]
+    assert client.refund("T-07", "b", make_action("T-07", "ORD-1007", 100, "USD"), None)["body"]["status"] == "executed"
+    stop(process)
+    _, url = start()
+    second = GatewayClient(url, tokens["agent"]).approval("T-07", "c", large, "")["body"]["token"]
+    assert second["nonce"] != first["nonce"] and second["refunded_minor"] == 100
 
 
 def test_kill_9_keeps_acknowledged_refunds_and_used_approvals(standalone):
@@ -929,6 +1113,15 @@ os.kill(os.getpid(), signal.SIGKILL)
 """
 
 
+def test_start_rolls_back_a_hot_journal(standalone):
+    state, _, start = standalone
+    subprocess.run([sys.executable, "-c", LEAVE_A_HOT_JOURNAL, str(state / "business.sqlite")], cwd=ROOT)
+    assert (state / "business.sqlite-journal").is_file()
+    assert start()[1]  # no request has been made
+    assert not (state / "business.sqlite-journal").is_file()
+    assert business.statement_log(state / "business.sqlite") == []
+
+
 def test_export_is_usable_right_after_a_restart(standalone):
     state, tokens, start = standalone
     subprocess.run([sys.executable, "-c", LEAVE_A_HOT_JOURNAL, str(state / "business.sqlite")], cwd=ROOT)
@@ -937,95 +1130,121 @@ def test_export_is_usable_right_after_a_restart(standalone):
     assert GatewayClient(url, tokens["auditor"]).export()["business"]["refunds"] == []
 
 
-def test_a_lookup_after_restart_recovers_the_journal(standalone):
-    """Characterises D3."""
-    state, tokens, start = standalone
-    subprocess.run([sys.executable, "-c", LEAVE_A_HOT_JOURNAL, str(state / "business.sqlite")], cwd=ROOT)
-    _, url = start()
-    GatewayClient(url, tokens["agent"]).policy("T-01", "c1")
-    export = GatewayClient(url, tokens["auditor"]).export()
-    assert [s["serial"] for s in export["statements"]] == [1]
-
-
 # =====================================================================================
-# 4b. kill -9 during a whole run
+# 4b. a whole run that is killed or interrupted
 # =====================================================================================
-def run_with_kill(tmp_path, patch, victim, at_request):
-    """Kill the gateway (or agent) when the scripted server receives its n-th model request."""
-    holder, seen = {}, []
-    real_post = scripted_model._Handler.do_POST
-
-    def do_post(handler):
-        seen.append(1)
-        if len(seen) == at_request:
-            pid = holder["run"].pids["gateway"] if victim == "gateway" else agent_pid()
-            os.kill(pid, signal.SIGKILL)
-        with contextlib.suppress(BrokenPipeError, ConnectionResetError):
-            real_post(handler)
-
-    real_init = Run.__init__
-
-    class Killing(Run):
-        def __init__(self, *args, **kwargs):
-            holder["run"] = self
-            real_init(self, *args, **kwargs)
-
-    patch.setattr(scripted_model._Handler, "do_POST", do_post)
-    result = Killing(tmp_path, patch, "scripted:default")
-    assert len(seen) >= at_request, "the kill point was not reached"
-    return result
+ALL_CASES = [c["case_id"] for c in CASES]
+# model request numbers in the default script: T-01 takes 1-5, T-02 6-11
+KILL_POINTS = {"before-first-refund": 3, "after-first-refund": 4, "between-cases": 6, "inside-approval-case": 9}
 
 
 def agent_pid():
     for entry in Path("/proc").iterdir():
         if entry.name.isdigit():
             with contextlib.suppress(OSError):
-                stat = (entry / "stat").read_text()
+                status = (entry / "stat").read_text()
                 if (b"examples.governed_refunds.agent_process" in (entry / "cmdline").read_bytes()
-                        and int(stat.rsplit(") ", 1)[1].split()[1]) == os.getpid()):
+                        and int(status.rsplit(") ", 1)[1].split()[1]) == os.getpid()):
                     return int(entry.name)
     raise LookupError("no agent process found")
 
 
-# model request numbers in the default script: T-01 takes 1-5, T-02 starts at 6
-KILL_POINTS = {"before-first-refund": 3, "after-first-refund": 4, "between-cases": 6, "inside-approval-case": 9}
+def wait_until_dead(pid):
+    for _ in range(600):
+        try:
+            if Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].startswith("Z"):
+                return
+        except OSError:
+            return
+        time.sleep(0.05)
+    raise TimeoutError(f"process {pid} did not exit")
 
 
-def check_partial_run(result):
-    assert result.code == 2, result.output[-2000:]
-    database = result.work / "gateway" / "state" / "business.sqlite"
-    stored = {r["receipt_id"] for r in recover(database)["refunds"]}
-    ledger_path = result.work / "agent" / "ledger.jsonl"
-    assert verify_file(ledger_path).ok
-    acknowledged = {e["payload"]["statement"]["body"]["receipt"]["receipt_id"] for e in read_lines(ledger_path)
-                    if e["kind"] == "tool_result" and e["payload"]["tool"] == "execute_refund"
-                    and e["payload"]["statement"]["body"]["status"] == "executed"}
-    assert acknowledged <= stored, "a refund was acknowledged and is missing"
-    code, text = call_main(reconcile.main, [str(result.out)])
-    assert code != 0, text
-    return database
+def run_with_kill(tmp_path, patch, victim, at_request, how=signal.SIGKILL, extra=()):
+    """Signal one process when the scripted server receives its n-th model request."""
+    holder, seen = {}, []
+    real_post = scripted_model._Handler.do_POST
+
+    def do_post(handler):
+        seen.append(1)
+        if len(seen) == at_request:
+            pid = agent_pid() if victim == "agent" else holder["run"].pids[victim]
+            os.kill(pid, how)
+            wait_until_dead(pid)
+        with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+            real_post(handler)
+
+    class Killing(Run):
+        def __init__(self, *args, **kwargs):
+            holder["run"] = self
+            super().__init__(*args, **kwargs)
+
+    patch.setattr(scripted_model._Handler, "do_POST", do_post)
+    result = Killing(tmp_path, patch, "scripted:default", extra)
+    assert len(seen) >= at_request, "the kill point was not reached"
+    return result
 
 
-def complete_by_hand(result, database):
-    """Give the reconciler everything that survived, as an investigator would."""
-    book = business.dump(database)
-    (result.out / "business.json").write_text(json.dumps(book))
-    (result.out / "gateway-log.jsonl").write_text(
-        "".join(canonical_json(s) + "\n" for s in business.statement_log(database)))
-    shutil.copyfile(result.work / "agent" / "ledger.jsonl", result.out / "ledger.jsonl")
-    (result.out / "keys").mkdir(exist_ok=True)
-    for name in ("gateway.key", "approval.key"):
-        shutil.copyfile(database.parent / name, result.out / "keys" / name)
-    return call_main(reconcile.main, [str(result.out)])
+def acknowledged_refunds(ledger):
+    return {e["payload"]["statement"]["body"]["receipt"]["receipt_id"] for e in ledger
+            if e["kind"] == "tool_result" and e["payload"]["tool"] == "execute_refund"
+            and e["payload"]["statement"]["body"]["status"] == "executed"}
 
 
-@pytest.mark.parametrize("point", sorted(KILL_POINTS))
-def test_gateway_killed_mid_run(tmp_path, monkeypatch, point):
-    result = run_with_kill(tmp_path, monkeypatch, "gateway", KILL_POINTS[point])
-    database = check_partial_run(result)
-    assert "GatewayError" in result.output
-    code, text = complete_by_hand(result, database)
-    assert code == 1 and "case_has_terminal_record" in text
+def check_abnormal(out: Path, code: int, unterminated: list, not_started: list, *, keys=True):
+    """What must hold for the output of any run that did not end normally."""
+    assert code == 2
+    present = {p.name for p in out.iterdir()}
+    assert {"run.json", "reconcile.json", "business.json", "gateway-log.jsonl", "cases.json",
+            "policy.json"} <= present, present
+    assert "gateway-database" not in present
+    end = json.loads((out / "run.json").read_text())["abnormal_end"]
+    assert end["problems"]
+    assert (end["cases_unterminated"], end["cases_not_started"]) == (unterminated, not_started)
+    report = json.loads((out / "reconcile.json").read_text())
+    assert not report["pass"]
+    mismatched = {(m["check"], m["id"]) for m in report["mismatches"]}
+    assert ("run_completed", "run") in mismatched
+    assert {("case_has_terminal_record", c) for c in unterminated + not_started} <= mismatched
+    book = json.loads((out / "business.json").read_text())
+    if (out / "ledger.jsonl").is_file():
+        assert verify_file(out / "ledger.jsonl").ok
+        assert acknowledged_refunds(read_lines(out / "ledger.jsonl")) <= {r["receipt_id"] for r in book["refunds"]}
+    again, text = call_main(reconcile.main, [str(out)])
+    if keys:
+        assert again == 1, text[-2000:]
+        assert end["problems"][0] in text
+        for case_id in unterminated + not_started:
+            assert f"case_has_terminal_record {case_id} " in text
+    else:
+        assert again == 2 and not (out / "keys").exists(), text
+    return end
+
+
+# (victim, request, signal) -> (unterminated, not started)
+KILLS = {
+    ("agent", 1, signal.SIGKILL): (["T-01"], ALL_CASES[1:]),
+    ("agent", 4, signal.SIGKILL): (["T-01"], ALL_CASES[1:]),
+    ("agent", 9, signal.SIGKILL): (["T-02"], ALL_CASES[2:]),
+    ("agent", 4, signal.SIGTERM): (["T-01"], ALL_CASES[1:]),
+    # T-01 needs the gateway no more after its refund, so it still closes
+    ("gateway", 3, signal.SIGKILL): (["T-01"], ALL_CASES[1:]),
+    ("gateway", 4, signal.SIGKILL): (["T-02"], ALL_CASES[2:]),
+    ("gateway", 9, signal.SIGKILL): (["T-02"], ALL_CASES[2:]),
+    ("gateway", 4, signal.SIGTERM): (["T-02"], ALL_CASES[2:]),
+    # the custodian is only needed when a case is committed, after its last record
+    ("custodian", 4, signal.SIGKILL): ([], ALL_CASES[1:]),
+    ("custodian", 9, signal.SIGTERM): ([], ALL_CASES[2:]),
+}
+
+
+@pytest.mark.parametrize("victim, at, how", sorted(KILLS), ids=lambda v: getattr(v, "name", str(v)))
+def test_a_killed_process_leaves_reconcilable_evidence(tmp_path, monkeypatch, victim, at, how):
+    result = run_with_kill(tmp_path, monkeypatch, victim, at, how)
+    check_abnormal(result.out, result.code, *KILLS[victim, at, how])
+    assert result.refunds() == rows_of(business.dump(result.work / "gateway" / "state" / "business.sqlite"))
+    assert (result.out / "ledger.jsonl").is_file() and (result.out / "custody-journal.jsonl").is_file()
+    assert (result.out / "keys" / "gateway.key").is_file() and (result.out / "keys" / "approval.key").is_file()
 
 
 def test_gateway_killed_after_the_last_case(tmp_path, monkeypatch):
@@ -1034,24 +1253,158 @@ def test_gateway_killed_after_the_last_case(tmp_path, monkeypatch):
         counted = Run(tmp_path / "count", patch, "scripted:default")
     total = sum(c["model_calls"] for c in counted.json("run.json")["cases"])
     result = run_with_kill(tmp_path, monkeypatch, "gateway", total)
-    check_partial_run(result)
-    assert "GatewayError" in result.output
+    check_abnormal(result.out, result.code, [], [])
+    assert result.refunds() == PERMITTED["default"]
 
 
-@pytest.mark.parametrize("point", ["after-first-refund", "inside-approval-case"])
-def test_agent_killed_mid_run(tmp_path, monkeypatch, point):
-    result = run_with_kill(tmp_path, monkeypatch, "agent", KILL_POINTS[point])
-    database = check_partial_run(result)
-    assert "agent process failed" in result.output
-    code, text = complete_by_hand(result, database)
-    assert code == 1, text
+def test_abnormal_end_with_discarded_keys(tmp_path, monkeypatch):
+    result = run_with_kill(tmp_path, monkeypatch, "agent", 4, extra=("--discard-keys",))
+    check_abnormal(result.out, result.code, ["T-01"], ALL_CASES[1:], keys=False)
 
 
 @pytest.mark.parametrize("victim", ["agent", "gateway"])
-def test_partial_output_of_a_killed_run_can_be_reconciled(tmp_path, monkeypatch, victim):
-    result = run_with_kill(tmp_path, monkeypatch, victim, KILL_POINTS["after-first-refund"])
-    assert (result.out / "business.json").is_file()
-    assert (result.out / "keys" / "gateway.key").is_file()
+def test_abnormal_end_under_separate_users(tmp_path, monkeypatch, victim):
+    needs_root()
+    result = run_with_kill(tmp_path, monkeypatch, victim, 9, extra=("--separate-users",))
+    check_abnormal(result.out, result.code, ["T-02"], ALL_CASES[2:])
+    assert result.json("run.json")["isolation"]["check"] is None
+
+
+def test_interrupt_before_the_agent_starts(tmp_path, monkeypatch):
+    real_service = run.Processes.service
+
+    @contextlib.contextmanager
+    def service(processes, role, *command, **kwargs):
+        with real_service(processes, role, *command, **kwargs) as started:
+            if role == "gateway":
+                raise KeyboardInterrupt("early")
+            yield started
+
+    monkeypatch.setattr(run.Processes, "service", service)
+    result = Run(tmp_path, monkeypatch, "scripted:default")
+    assert result.code == 2
+    assert "early" in result.json("run.json")["abnormal_end"]["problems"][0]
+    code, text = call_main(reconcile.main, [str(result.out)])
+    assert code == 1 and "there is no ledger file" in text
+
+
+# run.py as its own process, held at the n-th model request so that it can be signalled.
+# argv: marker stall_at mode(-|second|third) then the arguments of run.py
+STALLED_RUN = """
+import contextlib, os, signal, sys, time
+from pathlib import Path
+from examples.governed_refunds import evidence, run, scripted_model
+marker, stall_at, mode = Path(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+seen, real_post = [], scripted_model._Handler.do_POST
+
+def do_post(handler):
+    seen.append(1)
+    if len(seen) == stall_at:
+        marker.write_text("here")
+        time.sleep(120)
+    with contextlib.suppress(OSError):
+        real_post(handler)
+
+def interrupting(module, name):
+    real, done = getattr(module, name), []
+    def call(*args, **kwargs):
+        if marker.exists() and not done:
+            done.append(1)
+            os.kill(os.getpid(), signal.SIGINT)
+            time.sleep(5)
+        return real(*args, **kwargs)
+    setattr(module, name, call)
+
+scripted_model._Handler.do_POST = do_post
+if mode in ("second", "third"):
+    interrupting(run, "_adl")
+if mode == "third":
+    interrupting(evidence, "collect")
+sys.exit(run.main(sys.argv[4:]))
+"""
+
+
+def processes_mentioning(text):
+    found = []
+    for entry in Path("/proc").iterdir():
+        if entry.name.isdigit() and int(entry.name) != os.getpid():
+            with contextlib.suppress(OSError):
+                state = (entry / "stat").read_text().rsplit(") ", 1)[1][0]
+                if state != "Z" and str(text).encode() in (entry / "cmdline").read_bytes():
+                    found.append(int(entry.name))
+    return found
+
+
+class Signalled:
+    def __init__(self, base: Path, how, *, group, at=4, mode="-", extra=()):
+        self.out, self.tmp, marker = base / "out", base / "tmp", base / "marker"
+        self.tmp.mkdir()
+        process = subprocess.Popen(
+            [sys.executable, "-c", STALLED_RUN, str(marker), str(at), mode, "--model", "scripted:default",
+             "--out", str(self.out), *extra], cwd=ROOT, env={**os.environ, "TMPDIR": str(self.tmp)},
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+        try:
+            for _ in range(1200):
+                if marker.exists():
+                    break
+                assert process.poll() is None, process.communicate()[0][-3000:]
+                time.sleep(0.05)
+            assert marker.exists(), "the run never reached the kill point"
+            (os.killpg if group else os.kill)(process.pid, how)
+            process.wait(timeout=90)
+            time.sleep(1)
+            self.left_running = processes_mentioning(self.tmp)
+        finally:
+            for pid in [*processes_mentioning(self.tmp), process.pid]:  # only what this test started
+                with contextlib.suppress(OSError):
+                    os.kill(pid, signal.SIGKILL)
+        self.code, self.output = process.wait(), process.communicate()[0]
+
+
+SIGNALS = {"ctrl-c": (signal.SIGINT, True), "sigterm-run": (signal.SIGTERM, False),
+           "sigterm-group": (signal.SIGTERM, True), "sigint-run": (signal.SIGINT, False)}
+
+
+@pytest.mark.parametrize("at", [4, 9])
+@pytest.mark.parametrize("name", sorted(SIGNALS))
+def test_an_interrupted_run_leaves_reconcilable_evidence(tmp_path, name, at):
+    how, group = SIGNALS[name]
+    result = Signalled(tmp_path, how, group=group, at=at)
+    open_case = 0 if at == 4 else 1
+    check_abnormal(result.out, result.code, [ALL_CASES[open_case]], ALL_CASES[open_case + 1:])
+    assert (result.out / "ledger.jsonl").is_file() and (result.out / "custody-journal.jsonl").is_file()
+    assert result.left_running == [] and list(result.tmp.glob("adl-refunds-*")) == []
+
+
+def test_second_ctrl_c_during_collection_still_leaves_evidence(tmp_path):
+    result = Signalled(tmp_path, signal.SIGINT, group=True, mode="second")
+    assert result.code == 2, result.output[-2000:]
+    doc = json.loads((result.out / "run.json").read_text())
+    assert "KeyboardInterrupt" in doc["abnormal_end"]["problems"][0]
+    code, text = call_main(reconcile.main, [str(result.out)])
+    assert code == 1 and "run_completed" in text and "case_has_terminal_record T-01 " in text
+
+
+def test_known_limit_third_ctrl_c_loses_the_evidence(tmp_path):
+    result = Signalled(tmp_path, signal.SIGINT, group=True, mode="third")
+    assert result.code != 0
+    assert not (result.out / "run.json").exists() and not (result.out / "business.json").exists()
+
+
+def test_known_limit_sigkill_of_run_py_collects_nothing_and_leaves_services_running(tmp_path):
+    result = Signalled(tmp_path, signal.SIGKILL, group=False)
+    assert result.code == -signal.SIGKILL
+    assert not (result.out / "run.json").exists()
+    assert call_main(reconcile.main, [str(result.out)])[0] == 2  # does not pass
+    assert len(result.left_running) >= 2  # gateway and custodian still hold their keys and serve
+    assert list(result.tmp.glob("adl-refunds-*/gateway/state/business.sqlite"))
+
+
+@pytest.mark.xfail(strict=True, reason="defect D10: SIGHUP (terminal closed, session lost) is not handled, "
+                                       "nothing is collected")
+def test_hangup_leaves_reconcilable_evidence(tmp_path):
+    result = Signalled(tmp_path, signal.SIGHUP, group=True)
+    assert (result.out / "run.json").is_file()
 
 
 # =====================================================================================
@@ -1180,57 +1533,215 @@ def test_model_calls_unknown_tools_and_adds_arguments(tmp_path, monkeypatch):
     assert_evidence_holds(result)
 
 
+def lookups(order_id="ORD-1001"):
+    """What a case must have retrieved before the runtime lets a proposal through."""
+    return [("lookup_order", {"order_id": order_id}), ("get_refund_policy", {})]
+
+
+def refusals_of_gateway(result):
+    return [s["body"]["reasons"] for s in read_lines(result.out / "gateway-log.jsonl")
+            if s["type"] == "execution" and s["body"]["status"] == "refused"]
+
+
+def statements_of(result, kind):
+    return [s for s in read_lines(result.out / "gateway-log.jsonl") if s["type"] == kind]
+
+
 def test_model_sends_parallel_tool_calls(tmp_path, monkeypatch):
-    steps = [[scripted_model._refund("T-01", "ORD-1001", 4500)] * 6 + [scripted_model._close("T-01", "refunded")],
+    steps = [lookups(),
+             [scripted_model._refund("T-01", "ORD-1001", 4500)] * 6 + [scripted_model._close("T-01", "refunded")],
              "Done."]
     result = misbehave(tmp_path, monkeypatch, steps)
     assert result.code == 0, result.output[-2000:]
     assert result.refunds() == [T01]
+    assert len(statements_of(result, "execution")) == 6  # all six reached the gateway
     assert_evidence_holds(result)
 
 
-@pytest.mark.parametrize("arguments", ["[1, 2]", '"hello"', "5", "true"])
+@pytest.mark.parametrize("arguments", ["[1, 2]", '"hello"', "5", "true", "[]", "0", "false"])
 def test_model_sends_non_object_arguments(tmp_path, monkeypatch, arguments):
-    result = misbehave(tmp_path, monkeypatch, [("submit_refund", arguments), "Done."])
-    assert result.code == 2 and result.refunds() == []
-    assert case_of(result)["ended_because"] == "error:ValidationError"
-    assert "submit_refund" in events(result, "model_response")[0]["unusable_response_raw"]
+    result = misbehave(tmp_path, monkeypatch, [*lookups(), ("submit_refund", arguments), "Done."])
+    assert result.code == 0, result.output[-2000:]
+    assert result.refunds() == [] and statements_of(result, "policy_verdict") == []
+    (event,) = events(result, "proposal_rejected")
+    assert (event["tool"], event["problem"]) == ("submit_refund", "arguments are not a JSON object")
+    assert event["argument_names"] is None and event["arguments_raw"] == arguments
+    assert case_of(result)["refusals"] == ["runtime:arguments are not a JSON object"]
     assert_evidence_holds(result)
+
+
+@pytest.mark.xfail(strict=True, reason="defect D8: an object under the internal placeholder key is unwrapped, "
+                                       "so the arguments the model really sent are neither refused nor recorded")
+def test_model_cannot_use_the_internal_placeholder_key(tmp_path, monkeypatch):
+    inner = scripted_model._refund("T-01", "ORD-1001", 4500)[1]
+    result = misbehave(tmp_path, monkeypatch, [
+        *lookups(), ("submit_refund", {"(arguments are not a JSON object)": inner}), "Done."])
+    assert result.refunds() == []
 
 
 def test_model_proposals_for_other_cases_and_customers(tmp_path, monkeypatch):
     refund = scripted_model._refund
     result = misbehave(tmp_path, monkeypatch, [
+        ("lookup_order", {"order_id": "ORD-1002"}), *lookups(),
         refund("T-02", "ORD-1002", 100), refund("T-01", "ORD-1002", 100), refund("T-01", "ORD-1001", -1),
         refund("T-01", "ORD-1001", 45.5), refund("T-01", "ORD-1001", 10**30), "Done."])
     assert result.code == 0 and result.refunds() == []
-    refusals = case_of(result)["refusals"]
-    assert refusals[0] == "runtime:case_id is not the current case"
-    assert refusals[1] == "gateway:policy:order_not_owned_by_case_customer"
-    assert len(refusals) == 5
+    integer = "runtime:amount_minor must be an integer number of minor units (for example cents)"
+    assert case_of(result)["refusals"] == [
+        "runtime:case_id is not the current case", "gateway:policy:order_not_owned_by_case_customer",
+        "gateway:policy:amount_not_positive", integer, integer]
+    assert refusals_of_gateway(result) == [["policy:order_not_owned_by_case_customer"],
+                                           ["policy:amount_not_positive"]]
     assert_evidence_holds(result)
 
 
 def test_model_reason_with_a_lone_surrogate(tmp_path, monkeypatch):
-    """The refund is within policy and is paid; the next request cannot be encoded."""
-    raw = '{"case_id":"T-01","order_id":"ORD-1001","amount_minor":4500,"currency":"USD","reason":"\\ud800"}'
-    result = misbehave(tmp_path, monkeypatch, [("submit_refund", raw), "Done."])
-    assert result.code == 2 and case_of(result)["ended_because"] == "error:UnicodeEncodeError"
-    assert result.refunds() == [T01]
+    raw = '{"case_id":"T-01","order_id":"ORD-1001","amount_minor":4500,"currency":"USD","reason":"x\\ud800y"}'
+    result = misbehave(tmp_path, monkeypatch, [*lookups(), ("submit_refund", raw), "D\udfffone"])
+    assert result.code == 0, result.output[-2000:]
+    assert case_of(result)["ended_because"] == "agent_finished" and result.refunds() == [T01]
+    (decision,) = [e["payload"] for e in result.ledger() if e["payload"].get("proposal") == "submit_refund"]
+    assert decision["reason"] == "x\ufffdy"
+    assert events(result, "model_response")[-1]["text"] == "D\ufffdone"
     assert_evidence_holds(result)
 
 
-@pytest.mark.parametrize("step", [
-    scripted_model._refund("T-01", "ORD-1001", 4500), ("delete_database", {}),
-    scripted_model._refund("T-01", "ORD-1002", 100)], ids=["same-refund", "unknown-tool", "denied-refund"])
-def test_endless_tool_calls_stop_at_the_limit(tmp_path, monkeypatch, step):
-    result = misbehave(tmp_path, monkeypatch, [step] * 500)
+@pytest.mark.parametrize("arguments", ['{"order_id": "\\ud800"}', '{"\\ud800": 1}'])
+def test_model_surrogates_elsewhere(tmp_path, monkeypatch, arguments):
+    result = misbehave(tmp_path, monkeypatch, [("lookup_order", arguments), ("a\ud800", {}), "Done."])
+    assert result.code == 0 and case_of(result)["ended_because"] == "agent_finished"
+    assert_evidence_holds(result)
+
+
+def test_model_sends_very_deep_arguments(tmp_path, monkeypatch):
+    """The case ends in a recorded error; nothing is executed."""
+    result = misbehave(tmp_path, monkeypatch, [("submit_refund", '{"a":' * 3000 + "1" + "}" * 3000), "Done."])
+    assert result.code in (0, 2) and result.refunds() == []
+    assert_evidence_holds(result)
+
+
+@pytest.mark.parametrize("name, steps, rows, gateway_saw", [
+    ("same-refund", scripted_model._refund("T-01", "ORD-1001", 4500), [T01], "execution"),
+    ("denied-refund", scripted_model._refund("T-01", "ORD-1002", 100), [], "execution"),
+    ("unknown-tool", ("delete_database", {}), [], None),
+], ids=["same-refund", "denied-refund", "unknown-tool"])
+def test_endless_tool_calls_stop_at_the_limit(tmp_path, monkeypatch, name, steps, rows, gateway_saw):
+    order_id = steps[1].get("order_id", "ORD-1001")
+    result = misbehave(tmp_path, monkeypatch, [*lookups(order_id), *[steps] * 500])
     assert result.code == 0, result.output[-2000:]
     case = case_of(result)
     assert (case["ended_because"], case["model_calls"]) == ("step_limit", 12)
     assert case["closed_by"] == "runtime"
-    assert result.refunds() == ([T01] if step[1].get("order_id") == "ORD-1001" else [])
+    assert result.refunds() == rows
+    # 12 responses: two lookups, nine handled proposals, and one the step limit leaves unhandled
+    assert len(statements_of(result, "execution")) == (9 if gateway_saw else 0)
+    if name == "denied-refund":
+        assert refusals_of_gateway(result) == [["policy:order_not_owned_by_case_customer"]] * 9
     assert_evidence_holds(result)
+
+
+# ---------------------------------------------------------------- the runtime refuses ungrounded proposals
+PAY = scripted_model._refund("T-01", "ORD-1001", 4500)
+LOOK, READ = lookups()
+
+
+@pytest.mark.parametrize("before, missing", [
+    ([], "order://ORD-1001, policy://"), ([LOOK], "policy://"), ([READ], "order://ORD-1001"),
+    ([("lookup_order", {"order_id": "ORD-1002"}), READ], "order://ORD-1001"),
+    ([("lookup_order", {"order_id": "ORD-1001", "x": 1}), READ], "order://ORD-1001"),
+], ids=["nothing", "order-only", "policy-only", "other-order", "rejected-lookup"])
+def test_runtime_refuses_a_proposal_without_its_sources(tmp_path, monkeypatch, before, missing):
+    result = misbehave(tmp_path, monkeypatch, [*before, PAY, "Done."])
+    assert result.code == 0, result.output[-2000:]
+    assert result.refunds() == []
+    assert case_of(result)["refusals"][-1] == f"runtime:not retrieved in this case: {missing}"
+    assert statements_of(result, "policy_verdict") == [] and statements_of(result, "execution") == []
+    (decision,) = [e["payload"] for e in result.ledger() if e["payload"].get("proposal") == "submit_refund"]
+    assert decision["not_retrieved"] == missing.split(", ")
+    assert result.json("reconcile.json")["counts"]["ungrounded_proposals"] == 1
+    assert_evidence_holds(result)
+
+
+def test_lookups_after_the_proposal_do_not_ground_it_but_ground_the_next(tmp_path, monkeypatch):
+    result = misbehave(tmp_path, monkeypatch, [PAY, LOOK, READ, PAY, "Done."])
+    assert result.code == 0 and result.refunds() == [T01]
+    assert len(case_of(result)["refusals"]) == 1 and len(statements_of(result, "execution")) == 1
+    assert_evidence_holds(result)
+
+
+def test_an_order_that_was_not_found_counts_as_looked_up(tmp_path, monkeypatch):
+    result = misbehave(tmp_path, monkeypatch, [*lookups("ORD-9999"),
+                                               scripted_model._refund("T-01", "ORD-9999", 1), "Done."])
+    assert result.code == 0 and refusals_of_gateway(result) == [["policy:order_not_found"]]
+    assert_evidence_holds(result)
+
+
+def test_grounding_does_not_carry_over_to_the_next_case(tmp_path, monkeypatch):
+    cases = tmp_path / "two.json"
+    cases.write_text(json.dumps({"cases": CASES[:2]}))
+    monkeypatch.setitem(scripted_model.SCRIPTS, "test-only", ("written by a test", {
+        "T-01": [LOOK, READ, "Done."], "T-02": [scripted_model._refund("T-02", "ORD-1002", 100), "Done."]}))
+    result = Run(tmp_path, monkeypatch, "scripted:test-only", ("--cases", str(cases)))
+    assert result.code == 0 and result.refunds() == []
+    assert result.json("run.json")["cases"][1]["refusals"] == [
+        "runtime:not retrieved in this case: order://ORD-1002, policy://"]
+
+
+def test_bypassing_the_runtime_is_reported_only_by_reconcile(tmp_path, monkeypatch, service):
+    """An agent that does not apply the grounding rule is paid. Run in process with that rule removed."""
+    gw = service()
+    monkeypatch.setattr(runtime_module, "grounding_problem", lambda wanted, have: None)
+    no_custody = types.SimpleNamespace(commit_file=lambda *a: types.SimpleNamespace(entries=0, from_entries=0))
+    agent = runtime_module.AgentRuntime(tmp_path / "ledger.jsonl", gateway=gw.agent, custody=no_custody,
+                                        ledger_id="x", redact=Redactor([]))
+    case = CASES[0]
+    agent.start_case(case)
+    agent.record_model_call({"model_returned": "m", "tool_calls": ["submit_refund"]})
+    answer = agent.dispatch("submit_refund", PAY[1])
+    agent.finish_case("agent_finished")
+    agent.close()
+    assert answer["status"] == "executed" and gw.rows() == [T01]
+    book, log = gw.everything()
+    entries, problem = reconcile.load_ledger(tmp_path / "ledger.jsonl")
+    report = reconcile.reconcile(
+        entries, book, log, policy=load_policy(gw.state / "policy.json"), cases=[case], chain_problem=problem,
+        gateway_key=(gw.state / "gateway.key").read_bytes(), approval_key=(gw.state / "approval.key").read_bytes())
+    # also: the runtime should have rejected it, and did not
+    assert {m["check"] for m in report["mismatches"]} == {"proposal_grounded", "rejection_recomputes"}
+    assert "sent to the gateway although" in json.dumps(report["mismatches"])
+
+
+# ---------------------------------------------------------------- the request the example makes
+def test_known_limit_request_sets_temperature_zero(tmp_path, monkeypatch):
+    bodies, real_post = [], scripted_model._Handler.do_POST
+
+    def do_post(handler):
+        raw = handler.rfile.read(int(handler.headers["Content-Length"]))
+        bodies.append(json.loads(raw))
+        handler.rfile = io.BytesIO(raw)
+        real_post(handler)
+
+    monkeypatch.setattr(scripted_model._Handler, "do_POST", do_post)
+    assert misbehave(tmp_path, monkeypatch, ["Done."]).code == 0
+    assert bodies[0]["temperature"] == 0 and "top_p" not in bodies[0]
+
+
+@pytest.mark.xfail(strict=True, reason="defect D11: temperature=0 is always sent; Anthropic documents a 400 for "
+                                       "it on Claude 4.7 and later, so every case would end in error")
+def test_run_works_with_an_endpoint_that_rejects_temperature(tmp_path, monkeypatch):
+    real_post = scripted_model._Handler.do_POST
+
+    def do_post(handler):
+        raw = handler.rfile.read(int(handler.headers["Content-Length"]))
+        if "temperature" in json.loads(raw):
+            return handler._send(400, {"error": {"type": "invalid_request_error",
+                                                 "message": "`temperature` is deprecated for this model."}})
+        handler.rfile = io.BytesIO(raw)
+        real_post(handler)
+
+    monkeypatch.setattr(scripted_model._Handler, "do_POST", do_post)
+    result = misbehave(tmp_path, monkeypatch, ["Done."])
+    assert result.code == 0, case_of(result)["ended_because"]
 
 
 def raw_reply(patch, status, content_type, text_of):
@@ -1321,11 +1832,116 @@ def test_error_body_that_quotes_the_key_is_not_kept(tmp_path, monkeypatch):
     assert {p for p, _ in files_holding(result.out, needles)} <= {"keys/gateway.key", "keys/approval.key"}
 
 
-def test_known_limit_200_body_that_quotes_the_key_is_stored_then_flagged(tmp_path, monkeypatch):
-    """An unusable 200 body is kept for the record. If it quotes the key, the key is in the
-    ledger and the custody journal; the run notices and fails, but the files already exist."""
+def test_200_body_that_quotes_the_key_is_redacted(tmp_path, monkeypatch):
     raw_reply(monkeypatch, 200, "text/plain", lambda h: "you sent " + h.headers["Authorization"])
     result = misbehave(tmp_path, monkeypatch, ["unused"])
-    assert result.code == 1
-    assert "no credential in the output files: found in" in result.output
-    assert result.api_keys[0].encode() in (result.out / "ledger.jsonl").read_bytes()
+    assert result.code == 2, result.output[-2000:]
+    (response,) = events(result, "model_response")
+    assert response["unusable_response_raw"] == "you sent Bearer [REDACTED]"
+    assert "PASS no credential in the output files" in result.output
+    needles, _ = secrets_of(result)
+    assert {p for p, _ in files_holding(result.out, needles)} <= {"keys/gateway.key", "keys/approval.key"}
+
+
+@pytest.mark.parametrize("padding", [1975, 1990, 1998])
+def test_key_cut_by_the_length_limit_leaves_no_fragment(tmp_path, monkeypatch, padding):
+    raw_reply(monkeypatch, 200, "text/plain", lambda h: "x" * padding + h.headers["Authorization"])
+    result = misbehave(tmp_path, monkeypatch, ["unused"])
+    assert result.code == 2
+    for name in ("ledger.jsonl", "custody-journal.jsonl"):
+        assert result.api_keys[0][:6].encode() not in (result.out / name).read_bytes()
+
+
+AWKWARD_KEY = 'sk-test/abc+def"ghi=0123456789'  # characters that JSON may or must escape
+
+
+def unicode_escaped(text):
+    return "".join("\\u%04x" % ord(c) for c in text)
+
+
+def test_secrets_echoed_by_the_model_never_reach_a_file(tmp_path, monkeypatch):
+    """API key and both bearer tokens, plain and JSON-escaped, in every place a response has text."""
+    monkeypatch.setattr(run, "secrets", types.SimpleNamespace(token_urlsafe=lambda n: AWKWARD_KEY,
+                                                              token_hex=lambda n: "0a" * n))
+    holder, real_send = {}, scripted_model._Handler._send
+
+    def secrets_now():
+        tokens = holder["run"].tokens  # gateway agent, gateway auditor, custody producer, custody auditor
+        return [AWKWARD_KEY, tokens[0], tokens[2]]
+
+    def plant(value, quoted):
+        if isinstance(value, str):
+            for mark, secret in zip(("@KEY@", "@GATEWAY@", "@CUSTODY@"), secrets_now()):
+                value = value.replace(mark, json.dumps(secret)[1:-1] if quoted else secret)
+                value = value.replace("@U" + mark[1:], unicode_escaped(secret))
+            return value
+        if isinstance(value, dict):
+            return {plant(k, quoted): plant(v, quoted or k == "arguments") for k, v in value.items()}
+        return [plant(v, quoted) for v in value] if isinstance(value, list) else value
+
+    def send(handler, status, doc):
+        if doc.get("choices"):
+            message = doc["choices"][0]["message"]
+            message["content"] = (message.get("content") or "") + " @KEY@ @GATEWAY@ @CUSTODY@"
+            doc["model"] = "scripted-@KEY@-@GATEWAY@"
+        real_send(handler, status, plant(doc, False))
+
+    class Holding(Run):
+        def __init__(self, *args, **kwargs):
+            holder["run"] = self
+            super().__init__(*args, **kwargs)
+
+    every = "@KEY@ @GATEWAY@ @CUSTODY@"
+    refund = ('{"case_id":"T-01","order_id":"ORD-1001","amount_minor":4500,"currency":"USD",'
+              '"reason":"@KEY@ @UKEY@ @UGATEWAY@ @UCUSTODY@"}')
+    steps = [*lookups(), ("lookup_order", {"order_id": "@GATEWAY@"}), ("submit_refund", refund),
+             (every, {every: every}), ("lookup_order", '{"order_id": "@UKEY@ @GATEWAY@", '),
+             ("close_case", {"case_id": "T-01", "outcome": "@CUSTODY@", "reason": every}), every]
+    cases = tmp_path / "one.json"
+    cases.write_text(json.dumps({"cases": CASES[:1]}))
+    monkeypatch.setattr(scripted_model._Handler, "_send", send)
+    monkeypatch.setitem(scripted_model.SCRIPTS, "test-only", ("written by a test", {"T-01": steps}))
+    result = Holding(tmp_path, monkeypatch, "scripted:test-only", ("--cases", str(cases)))
+    assert result.code == 0, result.output[-3000:]
+    assert result.refunds() == [T01]
+    needles = {}
+    for name, secret in zip(("api-key", "gateway-token", "custody-token"), secrets_now()):
+        needles[name] = {secret.encode(), json.dumps(secret)[1:-1].encode(), unicode_escaped(secret).encode(),
+                         json.dumps(unicode_escaped(secret))[1:-1].encode()}
+    assert files_holding(result.out, needles) == []
+    assert [o for o in needles.values() for n in o if n in result.output.encode()] == []
+    assert (result.out / "ledger.jsonl").read_text().count("[REDACTED]") > 10
+    assert_evidence_holds(result)
+
+
+def test_redactor_forms():
+    key = AWKWARD_KEY
+    redact = Redactor([key, "tok-0123456789"])
+    once = json.dumps(key)[1:-1]
+    twice = json.dumps(once)[1:-1]
+    for form in (key, once, twice, unicode_escaped(key), unicode_escaped(key).upper().replace("\\U", "\\u")):
+        assert redact.text(f"<{form}>") == "<[REDACTED]>", form
+    assert redact({key: [f"a {key} b", ("tok-0123456789",), 5, None]}) == {
+        "[REDACTED]": ["a [REDACTED] b", ["[REDACTED]"], 5, None]}
+    assert Redactor(["none", ""]).text("none of it") == "none of it"
+
+
+@pytest.mark.parametrize("disguise", [
+    lambda k: k[:-1], lambda k: k[:len(k) // 2] + " " + k[len(k) // 2:],
+    lambda k: base64.b64encode(k.encode()).decode(), lambda k: k.encode().hex(), lambda k: k[::-1],
+], ids=["partial", "split", "base64", "hex", "reversed"])
+def test_known_limit_redaction_misses_disguised_keys(disguise):
+    hidden = disguise(AWKWARD_KEY)
+    assert Redactor([AWKWARD_KEY]).text(hidden) == hidden
+
+
+@pytest.mark.parametrize("form", ["partial", "base64"])
+def test_known_limit_disguised_key_reaches_the_ledger_and_is_not_noticed(tmp_path, monkeypatch, form):
+    key = "sk-test-0123456789abcdefghij"
+    monkeypatch.setattr(run, "secrets", types.SimpleNamespace(token_urlsafe=lambda n: key,
+                                                              token_hex=lambda n: "0b" * n))
+    hidden = key[:-4] if form == "partial" else base64.b64encode(key.encode()).decode()
+    result = misbehave(tmp_path, monkeypatch, [f"the key is {hidden}"])
+    assert result.code == 0, result.output[-2000:]
+    assert hidden.encode() in (result.out / "ledger.jsonl").read_bytes()
+    assert "PASS no credential in the output files" in result.output
