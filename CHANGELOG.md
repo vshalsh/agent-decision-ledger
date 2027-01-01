@@ -8,7 +8,7 @@
 - New step `governed_redteam` (tier `all`) and its committed result: the scripted evaluation of `probe` and `tampered`.
   A scripted model and a scripted adversary, not evidence about any language model.
 - The container wrapper exits 12 if there is a `.git` that Git cannot read, instead of treating the checkout as an unpacked archive.
-- `evidence/README.md` lists the paid live runs. `evidence/live/digests.json` holds the SHA-256 of their bundles, and
+- `evidence/README.md` lists the paid live runs, among them three evaluations of `probe` and `tampered`. `evidence/live/digests.json` holds the SHA-256 of their bundles, and
   `scripts/verify_live_evidence.py` checks downloaded bundles against it. The bundles are not committed yet.
 - CI: the `reproduce` job fetches the whole history and has more time.
 - Library, ledger format and the other existing results are unchanged.

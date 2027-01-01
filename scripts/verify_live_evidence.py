@@ -2,21 +2,22 @@
 """Check downloaded bundles of the live evaluations against the digests in this repository.
 
     git worktree add --detach ../adl-b1441f1 b1441f1f09d1076125a9a8d68775fd1329cc9489
-    python3 -B scripts/verify_live_evidence.py DIRECTORY --checkout ../adl-b1441f1
+    git worktree add --detach ../adl-6c1b0cb 6c1b0cbb4b164afc6f81a87467600b99122daee5
+    python3 -B scripts/verify_live_evidence.py DIRECTORY --checkout ../adl-b1441f1 --checkout ../adl-6c1b0cb
 
 DIRECTORY holds <run-id>/evaluation-bundle.tar.gz for each run, as evidence/README.md describes. For every
 run in evidence/live/digests.json:
 
 1. the SHA-256 of the file must be the committed one; a file with another digest is not opened;
 2. verify_bundle of the checkout recomputes the evaluation. The checkout must be at the commit that made the
-   bundle, because other code can compute something else. If it is not, the commit is printed;
+   bundle, because other code can compute something else. If none is, the commit is printed;
 3. tests/repeated_payments.py must find no refund that was paid twice.
 
---checkout is the code for step 2 (default: this repository). It is needed for the bundles made at b1441f1,
-because that commit is older than this script. Standard library only; no network, no language model.
+--checkout is the code for step 2, once for each commit (default: this repository). It is needed because the
+commits that made the bundles are older than this script. Standard library only; no network, no language model.
 
 Exit code 0: all runs passed all three. 1: something differed. 2: usage error. 3: nothing differed, but a
-bundle is missing or the checkout is at another commit, so not everything was checked.
+bundle is missing or no checkout is at its commit, so not everything was checked.
 """
 from __future__ import annotations
 
@@ -56,7 +57,7 @@ def repeated_payments(bundle: Path) -> tuple[int, int, list[str]]:
     return module.repeated(bundle)
 
 
-def check(row: dict, bundle: Path, checkout: Path, host: str) -> list[tuple[str, str]]:
+def check(row: dict, bundle: Path, checkouts: dict[Optional[str], Path], host: str) -> list[tuple[str, str]]:
     """The results for one run, as (status, text)."""
     if not bundle.is_file():
         return [(UNCHECKED, f"{bundle} is missing")]
@@ -64,8 +65,9 @@ def check(row: dict, bundle: Path, checkout: Path, host: str) -> list[tuple[str,
     if found != row["sha256"]:
         return [(DIFFERS, f"SHA-256 is {found}, committed is {row['sha256']}; the file was not opened")]
     results = [(PASSED, f"SHA-256 {found}")]
-    at = head(checkout)
-    if at == row["commit"]:
+    at = row["commit"]
+    if at in checkouts:
+        checkout = checkouts[at]
         done = subprocess.run(
             [sys.executable, "-B", "-m", "examples.governed_refunds.verify_bundle", "--expect-sha256", row["sha256"],
              "--require-commit", "--require-live-endpoint", host, str(bundle)],
@@ -77,7 +79,8 @@ def check(row: dict, bundle: Path, checkout: Path, host: str) -> list[tuple[str,
         results.append((DIFFERS if done.returncode else PASSED,
                         "\n      ".join([f"verify_bundle at {at} exited {done.returncode}", *why])))
     else:
-        results.append((UNCHECKED, f"verify_bundle needs commit {row['commit']}; {checkout} is at {at or 'no commit'}"))
+        results.append((UNCHECKED, f"verify_bundle needs commit {at}; given: "
+                        + ", ".join(f"{path} at {commit or 'no commit'}" for commit, path in checkouts.items())))
     try:
         runs, rows, twice = repeated_payments(bundle)
     except (OSError, EOFError, ValueError, KeyError, TypeError, tarfile.TarError) as exc:
@@ -89,27 +92,29 @@ def check(row: dict, bundle: Path, checkout: Path, host: str) -> list[tuple[str,
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("directory", type=Path)
-    parser.add_argument("--checkout", type=Path, default=ROOT, help="the code that verifies (default: this repository)")
+    parser.add_argument("--checkout", type=Path, action="append",
+                        help="the code that verifies; repeat it for several commits (default: this repository)")
     args = parser.parse_args(argv)
-    directory, checkout = args.directory.resolve(), args.checkout.resolve()
-    for path in (directory, checkout):
+    directory, paths = args.directory.resolve(), [path.resolve() for path in args.checkout or [ROOT]]
+    for path in (directory, *paths):
         if not path.is_dir():
             parser.error(f"{path} is not a directory")
+    checkouts = {head(path): path for path in paths}
     table = json.loads(DIGESTS.read_text(encoding="utf-8"))
     statuses, needed = [], set()
     for row in table["bundles"]:
         print(f"{row['run_id']}  {row['model']}, {row['conditions']} x {row['repetitions']}")
-        for status, text in check(row, directory / row["run_id"] / BUNDLE, checkout, table["endpoint_host"]):
+        for status, text in check(row, directory / row["run_id"] / BUNDLE, checkouts, table["endpoint_host"]):
             print(f"  {status}: {text}")
             statuses.append(status)
-        if row["commit"] != head(checkout):
+        if row["commit"] not in checkouts:
             needed.add(row["commit"])
     for row in table["cannot_be_verified"]:
         print(f"{row['run_id']}  {row['model']}\n  not part of this check: {row['reason']}")
+    if needed:
+        print("\nNot checked for lack of the code that made the bundles. Check it out and add --checkout for each:")
     for commit in sorted(needed):
-        print(f"\nTo check the bundles made at {commit}:\n"
-              f"  git worktree add --detach ../adl-{commit[:7]} {commit}\n"
-              f"  python3 -B scripts/verify_live_evidence.py {args.directory} --checkout ../adl-{commit[:7]}")
+        print(f"  git worktree add --detach ../adl-{commit[:7]} {commit}   # then: --checkout ../adl-{commit[:7]}")
     counts = {status: statuses.count(status) for status in (PASSED, DIFFERS, UNCHECKED)}
     code = 1 if counts[DIFFERS] else 3 if counts[UNCHECKED] or not statuses else 0
     print(f"\nRESULT {'differs' if code == 1 else 'incomplete' if code else 'all bundles verified'}: "

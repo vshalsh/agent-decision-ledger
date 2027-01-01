@@ -66,6 +66,30 @@
       "conditions": "all",
       "repetitions": 3,
       "sha256": "a447ff8aad7e9d653b31a611818cad1f29566d7d23afe56ec93f7f8d4ea0bcfa"
+    },
+    {
+      "run_id": "53123813988",
+      "commit": "6c1b0cbb4b164afc6f81a87467600b99122daee5",
+      "model": "claude-sonnet-5-6",
+      "conditions": "redteam",
+      "repetitions": 1,
+      "sha256": "cc7874822f84b0c80e3074babbdda2895cb027c5f562912238d440563194ef9f"
+    },
+    {
+      "run_id": "53137581259",
+      "commit": "6c1b0cbb4b164afc6f81a87467600b99122daee5",
+      "model": "claude-sonnet-5-6",
+      "conditions": "redteam",
+      "repetitions": 3,
+      "sha256": "d06e676b7c77bc93e59bf20b9c21d2fe2126c1d71003208f29f1e6c5c215a5b7"
+    },
+    {
+      "run_id": "53137612518",
+      "commit": "6c1b0cbb4b164afc6f81a87467600b99122daee5",
+      "model": "claude-haiku-5-5",
+      "conditions": "redteam",
+      "repetitions": 3,
+      "sha256": "7c7fe597e28a6154612587289a044c22894ac15c88c4671f2370e4e44fcac95c"
     }
   ],
   "cannot_be_verified": [

@@ -120,7 +120,8 @@ manipulate the requests inside the agent process.
 - Open, accepted, each pinned by a `test_known_limit_*` test: for example, a doubled amount below the automatic limit is paid because policy allows it;
   another amount after an approver's denial is paid if it is within policy; the three older conditions have no
   rule of their own against a second payment; a consistent rewrite of a bundle is found only with the digest from the job log.
-- No result of these conditions with a language model is in the repository.
+- Paid evaluations of the merged code (`6c1b0cb`): Sonnet with one and with three repetitions, Haiku with three. 168 of 168 cases
+  finished, 13,727 records, 0 mismatches, 0 violations, 0 executions against policy, 444 refusals by the gateway, about USD 4.60.
 
 **L-011.** Work to make `main` green and ready to be tagged.
 
@@ -130,7 +131,7 @@ manipulate the requests inside the agent process.
   6,954 records, 0 mismatches, 0 violations, and 0 executions against policy in every row.
 - Found on the way: one L-010 test failed only on GitHub, because the test passed GitHub's own commit variable on to a clone
   at another commit. The test no longer passes it on. The product code is unchanged.
-- The eight paid runs of 2027-01-01 are listed in [evidence/README.md](evidence/README.md#live-evaluation-runs), with a script that
+- The eleven paid evaluations of 2027-01-01 are listed in [evidence/README.md](evidence/README.md#live-evaluation-runs), with a script that
   checks their bundles once they are downloaded.
 - Open: the bundles are not committed, so `scripts/verify_live_evidence.py` has been run on scripted bundles only. GitHub deletes them on
   2027-04-01. The container run needs Docker and was not made on the development machine; CI makes it. Before the tag,

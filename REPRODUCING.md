@@ -246,16 +246,17 @@ mutations above can.
 
 ## Live model evaluation
 
-Nine paid runs of the workflow `Live agent run` are on record. `scripts/reproduce.py` covers none of them: a live run
+Twelve paid runs of the workflow `Live agent run` are on record. `scripts/reproduce.py` covers none of them: a live run
 cannot be repeated with the same result, only its recorded evidence can be checked again.
 
-**Eight evaluations of 2027-01-01** made bundles that can be verified again. Their figures, digests and limits are in
+**Eleven evaluations of 2027-01-01** made bundles that can be verified again. Their figures, digests and limits are in
 [evidence/README.md](evidence/README.md#live-evaluation-runs). The bundles are not in this repository yet. Whoever has
-downloaded them checks them with the code of the commit that made them:
+downloaded them checks them with the code of the two commits that made them:
 
 ```sh
 git worktree add --detach ../adl-b1441f1 b1441f1f09d1076125a9a8d68775fd1329cc9489
-python3 -B scripts/verify_live_evidence.py DIRECTORY --checkout ../adl-b1441f1
+git worktree add --detach ../adl-6c1b0cb 6c1b0cbb4b164afc6f81a87467600b99122daee5
+python3 -B scripts/verify_live_evidence.py DIRECTORY --checkout ../adl-b1441f1 --checkout ../adl-6c1b0cb
 ```
 
 **The evidence of the first run cannot be reconciled again:**
