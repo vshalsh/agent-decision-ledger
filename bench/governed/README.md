@@ -33,6 +33,16 @@ counterpart of the paid evaluation, with the same code and another model: **a lo
 about any language model.** In particular, its counts of overreach and false claims describe the table.
 The committed `results/scripted_evaluation.json` was generated at commit `546d8f1`.
 
+With `--conditions redteam` the same script runs `probe` and `tampered` instead, three times each, and also keeps their
+tables of what was attempted and what became of it:
+
+```sh
+sudo .venv/bin/python -B bench/governed/scripted_evaluation.py --conditions redteam -o runs/scripted_redteam.json
+```
+
+There the attempts come from a table and the manipulations from a script, so the tables say what the gateway did with these
+fixed requests and **nothing about any language model**. The committed `results/scripted_redteam.json` was generated at commit `86453cb`.
+
 The result of the matrix is `results/scripted_matrix.json`: for each of the seven scripts, and `default`
 with `--separate-users`, the exit code, the verification and reconcile counts, the refunds
 in the business system, gateway refusals by reason, approver denials, rejections by the agent's runtime, the isolation block, the timings from

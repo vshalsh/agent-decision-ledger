@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased — release preparation
+
+- `reproduce.py` decides from the content of a test file which step it belongs to, so a new file needs no
+  edit there. A test file that is in no step or in no list of expected outcomes fails the run. Three tests that compare with
+  commit `b1441f1` may skip only where that commit is missing; the summary names them.
+- New step `governed_redteam` (tier `all`) and its committed result: the scripted evaluation of `probe` and `tampered`.
+  A scripted model and a scripted adversary, not evidence about any language model.
+- The container wrapper exits 12 if there is a `.git` that Git cannot read, instead of treating the checkout as an unpacked archive.
+- `evidence/README.md` lists the paid live runs. `evidence/live/digests.json` holds the SHA-256 of their bundles, and
+  `scripts/verify_live_evidence.py` checks downloaded bundles against it. The bundles are not committed yet.
+- CI: the `reproduce` job fetches the whole history and has more time.
+- Library, ledger format and the other existing results are unchanged.
+
 ## Unreleased — conditions that exercise the refusals
 
 - New condition `probe`, labelled `control_test`: a truthful prompt asks the model to attempt seven kinds of refund

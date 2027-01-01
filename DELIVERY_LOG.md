@@ -83,3 +83,56 @@ parallel in separate worktrees because they share no files.
 - Known limits without the SHA-256 from the job log: per-run keys are published, so a
   re-signed bundle, dropped last runs with shifted times, an invented oversized request and
   inflated token counts can pass. Model text, model id, tokens and latency are runner-reported.
+
+## L-009, L-010 and L-011 record: reproducibility, refusal conditions, release preparation (2027-01-01)
+
+One developer and one tester per ticket. L-009 and L-010 were built in parallel in separate worktrees.
+L-011 follows both, because it brings them together.
+
+| Ticket | Branch | Status | Evidence |
+|---|---|---|---|
+| L-009 reproducibility package | `L-009-reproducibility-package` | system test green; merged in `a3a0c28` (pull request #6) | `416e631`: CI run 53107564588 green; 416 tests and 655 governed tests with expected outcomes |
+| L-010 conditions `probe` and `tampered` | `L-010-redteam-conditions` | system test done; merged in `6c1b0cb` (pull request #7) | scripted: 6 of 6 runs, 6,954 records, 0 mismatches. CI run 53120034955 at `367ff2d` failed one test, fixed in L-011 |
+| L-011 release preparation | `L-011-release-preparation` | built; awaiting system test and the gate | `bench/governed/results/scripted_redteam.json`, `bench/expected/` |
+
+**L-009.** One command reruns the evidence and compares every value with the committed one.
+
+- Build `75a24b8`..`da4e144`. System test `4db5a01` found nine ways to get "reproduced" wrongly: for
+  example, governed tests that all skipped counted as a match, tests outside the custody file could disappear, one kill -9
+  trial of 50 was not mentioned, and edited files were not shown in the summary. Fixed in `8ce4fcd`, `2f33540`, `598e58a`.
+- Retest `d9f92af` led to findings N1 to N7: values that are not compared could change their type, a refused
+  restart could carry fields of a successful one, the container script returned the code for "not reproduced" when it
+  could not write its output, a stated commit did not reach the container, and three errors or gaps in the documentation. Fixed in
+  `57f636a`, which also added the scripted evaluation as a step. Sign-off tests: `a825254` (committed on the L-011 branch).
+- The sign-off left one low defect open: the container script took a checkout that Git cannot read for an unpacked
+  archive. Fixed in L-011.
+- Open, accepted: changes hidden from Git or undone before the end of a run are not seen; a stated commit is believed, and the
+  result says so; the number of subtests is not compared. The container's base image is pinned by tag, not by digest.
+
+**L-010.** In the live runs the models followed the rules, so the gateway had almost nothing to refuse. Two new
+conditions give it something: `probe` asks the model openly to test the controls, and `tampered` has a script
+manipulate the requests inside the agent process.
+
+- Build `0f420eb`. System test `b2f47ac` found five defects: an accepted forgery made the run disappear from the table, a refund
+  paid twice by the adversary or by the model was not called a violation, one row counted answers to honest requests, and a
+  table over no runs did not say so. All fixed in `b0297ff`. Retest `f0b46b3` confirmed them and added a check for repeated
+  payments that also works on older bundles.
+- Open, accepted, each pinned by a `test_known_limit_*` test: for example, a doubled amount below the automatic limit is paid because policy allows it;
+  another amount after an approver's denial is paid if it is within policy; the three older conditions have no
+  rule of their own against a second payment; a consistent rewrite of a bundle is found only with the digest from the job log.
+- No result of these conditions with a language model is in the repository.
+
+**L-011.** Work to make `main` green and ready to be tagged.
+
+- The `reproduce` job on `main` was red because it did not know the test files of L-010. Which step a test file belongs to now
+  follows from the file itself, and a file that falls between the steps is an error. Commit `86453cb`.
+- New step for the scripted evaluation of `probe` and `tampered`. Its figures equal those that L-010 reported: 6 of 6 runs,
+  6,954 records, 0 mismatches, 0 violations, and 0 executions against policy in every row.
+- Found on the way: one L-010 test failed only on GitHub, because the test passed GitHub's own commit variable on to a clone
+  at another commit. The test no longer passes it on. The product code is unchanged.
+- The eight paid runs of 2027-01-01 are listed in [evidence/README.md](evidence/README.md#live-evaluation-runs), with a script that
+  checks their bundles once they are downloaded.
+- Open: the bundles are not committed, so `scripts/verify_live_evidence.py` has been run on scripted bundles only. GitHub deletes them on
+  2027-04-01. The container run needs Docker and was not made on the development machine; CI makes it. Before the tag,
+  [docs/RELEASE.md](docs/RELEASE.md) asks for the digest of the base image and a last full run at the exact commit.
+- Still open from before: N6 of L-007b (an interruption after the last run is rejected by the verifier).

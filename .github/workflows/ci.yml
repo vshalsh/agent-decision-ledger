@@ -116,7 +116,7 @@ jobs:
   # Reruns the committed evidence and fails if a compared field differs (REPRODUCING.md).
   reproduce:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 180
     permissions:
       contents: read
     steps:

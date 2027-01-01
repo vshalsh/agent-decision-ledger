@@ -306,8 +306,10 @@ def main_checkout(directory):
 
 
 def python_at(checkout, *arguments):
+    # In GitHub Actions, GITHUB_SHA is another commit than that of the clone, and PROVENANCE.json would record it.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GITHUB_")}
     return subprocess.run([sys.executable, "-B", "-m", *arguments], cwd=checkout,
-                          env={**os.environ, "PYTHONPATH": str(checkout)}, capture_output=True, text=True, timeout=600)
+                          env={**env, "PYTHONPATH": str(checkout)}, capture_output=True, text=True, timeout=600)
 
 
 MATRIX = ["--conditions", "all", "--repetitions", "3", "--budget-tier", "standard", *PRICES, "9"]
