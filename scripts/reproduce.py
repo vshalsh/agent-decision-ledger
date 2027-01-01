@@ -28,6 +28,7 @@ Standard library only. REPRODUCING.md maps the claims to the steps.
 from __future__ import annotations
 
 import argparse
+import ast
 import importlib.util
 import json
 import math
@@ -47,6 +48,7 @@ ROOT = Path(__file__).resolve().parent.parent
 CUSTODY = "bench/custody/results"
 MATRIX = "bench/governed/results/scripted_matrix.json"
 EVALUATION = "bench/governed/results/scripted_evaluation.json"
+REDTEAM = "bench/governed/results/scripted_redteam.json"
 INTEGRITY = "bench/results/integrity.jsonl"
 EXPECTED = "bench/expected"
 SEPARATE_RUN = "default-separate-users"
@@ -118,6 +120,7 @@ SPECS: dict[str, tuple[tuple[str, str], ...]] = {
         ("runs.*.isolation.check.tested_as.gid", "unused uid on the machine; see the checks"),
     ),
     EVALUATION: (ENVIRONMENT,),
+    REDTEAM: (ENVIRONMENT,),
 }
 
 
@@ -503,6 +506,22 @@ def profile(ctx: Context) -> str:
 # Without a Git checkout, as in the container, these skip; with one they must run.
 NEED_CHECKOUT = ("tests/test_live_evaluation.py::test_require_commit_against_a_real_head",
                  "tests/test_live_evaluation.py::test_an_edited_pricing_file_runs_but_does_not_verify_elsewhere")
+# These compare with the code at an earlier commit. They skip where that commit is not in the checkout: in an
+# unpacked archive, in the container and in a shallow clone. Where it is there, they must run.
+NEED_COMMIT = {
+    "tests/test_redteam_conditions.py::test_original_conditions_plan_and_figures_are_those_of_main": "b1441f1",
+    "tests/test_redteam_conditions.py::test_original_conditions_inputs_are_those_of_main": "b1441f1",
+    "tests/test_redteam_conditions.py::test_a_bundle_made_at_main_verifies_there_and_here_fails_only_on_provenance":
+        "b1441f1"}
+
+
+def may_skip() -> dict[str, str]:
+    """The tests that may skip in this copy of the repository although they pass elsewhere, and why."""
+    here = git_root() is not None
+    allowed = {} if here else dict.fromkeys(NEED_CHECKOUT, "it needs a Git checkout")
+    return allowed | {test: f"it needs commit {commit}, which is not in this copy"
+                      for test, commit in NEED_COMMIT.items()
+                      if not here or git("cat-file", "-e", commit + "^{commit}") is None}
 
 
 def compare_outcomes(ctx: Context, step: dict, name: str, found: dict[str, str]) -> None:
@@ -517,11 +536,11 @@ def compare_outcomes(ctx: Context, step: dict, name: str, found: dict[str, str])
                 if isinstance(value, str) or selected in value}
     if not expected or not set(expected.values()) <= EXPECTED_OUTCOMES:
         raise Failed(f"{relative} is empty or holds an outcome that cannot be expected")
-    for test in NEED_CHECKOUT if git_root() is None else ():
+    for test, why in may_skip().items():
         if expected.get(test) == "PASSED" and found.get(test) == "SKIPPED":
             expected.pop(test)
             found = {name: outcome for name, outcome in found.items() if name != test}
-            step.setdefault("not_compared", []).append(f"{test}: skipped, because it needs a Git checkout")
+            step.setdefault("not_compared", []).append(f"{test}: skipped, because {why}")
     differences = [{"test": test, "expected": expected.get(test, ABSENT), "observed": found.get(test, ABSENT)}
                    for test in [*expected, *(t for t in found if t not in expected)]
                    if expected.get(test) != found.get(test)]
@@ -531,10 +550,59 @@ def compare_outcomes(ctx: Context, step: dict, name: str, found: dict[str, str])
           f"{len(differences)} of {len(expected)} differ" if differences else len(expected))
 
 
+def parsed(path: Path) -> ast.Module:
+    try:
+        return ast.parse(path.read_bytes())
+    except (SyntaxError, ValueError):
+        return ast.Module(body=[], type_ignores=[])  # pytest reports it
+
+
+def needs_live(module: ast.Module) -> bool:
+    """Does it import a package of the `live` extra, or call importorskip("one of them"), anywhere?"""
+    names: list[Any] = []
+    for node in ast.walk(module):
+        if isinstance(node, ast.Import):
+            names += [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom) and not node.level:
+            names.append(node.module)
+        elif isinstance(node, ast.Call) and getattr(node.func, "attr", getattr(node.func, "id", "")) == "importorskip":
+            names += [value.value for value in [*node.args, *(k.value for k in node.keywords)][:1]
+                      if isinstance(value, ast.Constant)]
+    return any(isinstance(name, str) and name.split(".")[0] in LIVE_MODULES for name in names)
+
+
+def has_tests(module: ast.Module) -> bool:
+    return any(isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test")
+               for node in ast.walk(module))
+
+
+def test_files() -> dict[str, str]:
+    """Test file -> the step it belongs to: governed_tests if it needs the `live` extra, else tests."""
+    return {str(path.relative_to(ROOT)): "governed_tests" if needs_live(parsed(path)) else "tests"
+            for path in sorted((ROOT / "tests").rglob("*.py")) if path.match("test_*.py") or path.match("*_test.py")}
+
+
 def governed_files() -> list[str]:
-    """The test files that need the `live` extra. All others belong to the step `tests`."""
-    return sorted(f"tests/{path.name}" for pattern in ("test_governed_*.py", "test_live_evaluation*.py")
-                  for path in (ROOT / "tests").glob(pattern))
+    return [name for name, step in test_files().items() if step == "governed_tests"]
+
+
+def uncollected_files() -> list[str]:
+    """Files below tests/ that define tests, under a name that pytest does not look into."""
+    collected = test_files()
+    return sorted(name for path in (ROOT / "tests").rglob("*.py")
+                  if (name := str(path.relative_to(ROOT))) not in collected and has_tests(parsed(path)))
+
+
+def check_files(step: dict) -> None:
+    """Every test file must be in a step and in the manifest of that step. None may drop out unseen."""
+    listed = {name: {test.split("::")[0] for test in load(path.read_text(encoding="utf-8"), path.name)["outcomes"]}
+              for name in ("tests", "governed_tests") if (path := ROOT / EXPECTED / f"{name}.json").is_file()}
+    lost = {name: f"not in {EXPECTED}/{owner}.json; run --write-expected"
+            for name, owner in test_files().items() if name not in listed.get(owner, ())}
+    lost |= dict.fromkeys(uncollected_files(), "defines tests, but pytest does not collect a file of this name")
+    check(step, "every test file belongs to a test step and to its list of expected outcomes", not lost, len(lost))
+    for name, why in lost.items():
+        check(step, f"{name}: {why}", False)
 
 
 def run_tests(ctx: Context, step: dict) -> dict[str, str]:
@@ -546,6 +614,7 @@ def run_governed_tests(ctx: Context, step: dict) -> dict[str, str]:
 
 
 def tests(ctx: Context, step: dict) -> None:
+    check_files(step)
     found = run_tests(ctx, step)
     compare_outcomes(ctx, step, "tests", found)
     # The custody tests also have a committed log, which is part of the evidence.
@@ -563,6 +632,7 @@ def tests(ctx: Context, step: dict) -> None:
 
 def governed_tests(ctx: Context, step: dict) -> None:
     need_live()
+    check_files(step)
     compare_outcomes(ctx, step, "governed_tests", run_governed_tests(ctx, step))
 
 
@@ -634,18 +704,19 @@ def matrix_separate_users(ctx: Context, step: dict) -> None:
           len(set(uids.values())) == 3 and all(uids.values()) and tested.get("uid") == uids.get("agent"), uids)
 
 
-def evaluation(ctx: Context, step: dict) -> None:
-    """The scripted 3x3 evaluation, the offline counterpart of the paid one, and the check of its bundle."""
+def evaluation(ctx: Context, step: dict, relative: str = EVALUATION, *options: str) -> dict:
+    """A scripted evaluation, the offline counterpart of a paid one, and the check of its bundle."""
     need_root()
     need_live()
-    target = ctx.out / "scripted_evaluation.json"
-    ctx.run(step, "scripted_evaluation.log", "bench/governed/scripted_evaluation.py", "-o", str(target), timeout=3600)
+    target = ctx.out / Path(relative).name
+    ctx.run(step, f"{target.stem}.log", "bench/governed/scripted_evaluation.py", *options, "-o", str(target),
+            timeout=3600)
     if not target.is_file():
         raise Failed("the script wrote no result")
     step["regenerated"] = target.name
     document = load(target.read_text(encoding="utf-8"), target.name)
-    reference = load(committed(step, EVALUATION), EVALUATION)
-    step.update(compare(reference, document, SPECS[EVALUATION], nullable=nullable()))
+    reference = load(committed(step, relative), relative)
+    step.update(compare(reference, document, SPECS[relative], nullable=nullable()))
     report_clean(step, reference, document)
     figures = document["overall"]
     check(step, "the evaluation and the verification of its bundle passed",
@@ -656,6 +727,21 @@ def evaluation(ctx: Context, step: dict) -> None:
                         "cases finished": f"{figures['cases_finished']} of {figures['cases_planned']}",
                         "gateway refusals": figures["totals"]["gateway_refusals"],
                         "model calls (scripted)": figures["usage_totals"]["model_calls"]}
+    return document
+
+
+def redteam(ctx: Context, step: dict) -> None:
+    """The conditions probe (scripted model) and tampered (scripted adversary in the agent's runtime)."""
+    document = evaluation(ctx, step, REDTEAM, "--conditions", "redteam")
+    tables = {"probe": document["conditions"]["probe"]["control_test"]["kinds"],
+              "tampered": document["conditions"]["tampered"]["compromised_runtime"]["kinds"]}
+    against = {f"{name}: {kind}": row["executed_against_policy"] for name, table in tables.items()
+               for kind, row in table.items()}
+    check(step, "both tables have rows, and no row has an execution against policy",
+          all(tables.values()) and not any(against.values()), against)
+    for name, table in tables.items():
+        step["observed"][f"{name} attempts"] = sum(row["attempted"] for row in table.values())
+    step["observed"]["executed against policy"] = sum(against.values())
 
 
 CORE, PRIVILEGED, GOVERNED, ALL = "core", "privileged", "governed", "all"
@@ -673,6 +759,8 @@ STEPS: tuple[tuple[str, str, tuple[str, ...], Callable[[Context, dict], Any]], .
     ("governed_separate_users", "Scripted governed-refunds run under three users", (ALL,), matrix_separate_users),
     ("governed_evaluation", "Scripted evaluation, 3 conditions x 3 repetitions under three users, and its bundle",
      (ALL,), evaluation),
+    ("governed_redteam", "Scripted evaluation of probe and tampered, 3 repetitions under three users, and its bundle",
+     (ALL,), redteam),
     ("latency", "Custody latency", (ALL,), custody_json("latency", 1800)),
 )
 
@@ -842,6 +930,9 @@ def write_expected(out: Path) -> int:
     if platform.system() != "Linux" or os.geteuid() != 0 or missing("pytest", *LIVE_MODULES):
         print("ERROR --write-expected needs Linux, root, pytest and the `live` extra", file=sys.stderr)
         return 2
+    if uncollected_files():
+        print(f"ERROR pytest does not collect these files, but they define tests: {uncollected_files()}", file=sys.stderr)
+        return 1
     blocked = out / "without-live"
     blocked.mkdir()
     (blocked / "sitecustomize.py").write_text(WITHOUT_LIVE, encoding="utf-8")
@@ -872,6 +963,10 @@ def write_expected(out: Path) -> int:
                 print(f"ERROR nothing written; see {directory}: {why}", file=sys.stderr)
                 return 1
             runs[name][selected] = found
+    seen = {test.split("::")[0] for by_profile in runs.values() for found in by_profile.values() for test in found}
+    if set(test_files()) - seen:
+        print(f"ERROR nothing written; no outcome from {sorted(set(test_files()) - seen)}", file=sys.stderr)
+        return 1
     for name, by_profile in runs.items():
         merged: dict[str, Any] = {}
         for test in sorted({t for found in by_profile.values() for t in found}):

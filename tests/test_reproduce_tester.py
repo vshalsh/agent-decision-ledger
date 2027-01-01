@@ -498,8 +498,6 @@ def test_the_wrapper_exits_12_when_git_cannot_read_the_state(tmp_path):
     assert done.returncode == 12 and "RESULT Git cannot read the state" in done.stderr and arguments == []
 
 
-@pytest.mark.xfail(strict=True, reason="DEFECT: a .git that Git refuses to read is treated as an unpacked archive, "
-                                       "so a stated commit is passed on for a checkout")
 def test_the_wrapper_does_not_treat_an_unreadable_checkout_as_an_archive(tmp_path):
     # What Git does with a checkout of another user (without safe.directory or SUDO_UID).
     (tmp_path / "tree" / ".git").mkdir(parents=True)

@@ -123,6 +123,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0  # three tests compare with the commit of the paid runs; without it they skip
       - name: In the container, tier governed
         run: scripts/reproduce-in-container.sh governed "$RUNNER_TEMP/reproduction-container"
       - uses: actions/setup-python@v5

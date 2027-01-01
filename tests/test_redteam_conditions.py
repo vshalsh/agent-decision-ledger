@@ -293,7 +293,9 @@ def redteam(tmp_path_factory):
 
 
 def main_checkout(directory):
-    """A clone at the commit of the paid runs, or skip (a shallow CI checkout does not have it)."""
+    """A clone at the commit of the paid runs, or skip (an archive and a shallow checkout do not have it)."""
+    if not shutil.which("git") or not (ROOT / ".git").exists():  # Git could answer for a repository around it
+        pytest.skip(f"commit {MAIN} is not here: no Git checkout")
     have = subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", MAIN + "^{commit}"], capture_output=True)
     if have.returncode:
         pytest.skip(f"commit {MAIN} is not in this checkout")
