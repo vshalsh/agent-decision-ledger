@@ -22,7 +22,11 @@ htmlcov/
 # Generated ledgers / reports from local runs
 *.jsonl
 !tests/fixtures/*.jsonl
+!bench/results/*.jsonl
 report*.html
+# Archived run evidence is committed on purpose, see evidence/README.md
+!evidence/live/**/*.jsonl
+!evidence/live/**/report*.html
 /runs/
 
 # OS / editors

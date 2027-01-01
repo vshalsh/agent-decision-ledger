@@ -1,0 +1,15 @@
+# Applies to Dockerfile.reproduce only (BuildKit); bench/custody/Dockerfile is not affected.
+.git
+.venv
+venv
+runs
+build
+dist
+**/__pycache__
+**/*.egg-info
+**/.pytest_cache
+.env
+.env.*
+**/*.adl-key
+**/*.adl-checkpoint
+.adl-private
