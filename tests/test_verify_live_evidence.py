@@ -127,22 +127,31 @@ def test_the_committed_digests_are_those_of_the_table_in_the_readme():
 
 # ------------------------------------------------------------------ the files beside a bundle
 @pytest.fixture
-def copied(tmp_path):
-    """One committed run, copied, with its row of digests.json."""
-    committed_or_skip()
-    row = next(r for r in TABLE["bundles"] if r["run_id"] == "53137612518")
-    shutil.copytree(live.DIGESTS.parent / row["run_id"], tmp_path / row["run_id"])
-    return row, tmp_path / row["run_id"] / live.BUNDLE
+def made_up(tmp_path):
+    """A bundle with the two files that an artifact has beside it, and its row of digests.json."""
+    directory, report = tmp_path / "1", b"# Evaluation\n\n**Checks hold: yes.**\n"
+    directory.mkdir()
+    with tarfile.open(directory / live.BUNDLE, "w:gz") as tar:
+        member = tarfile.TarInfo("evaluation/evaluation.md")
+        member.size = len(report)
+        tar.addfile(member, io.BytesIO(report))
+    row = {"run_id": "1", "commit": "c" * 40, "model": "model-a",
+           "sha256": sha256((directory / live.BUNDLE).read_bytes()).hexdigest()}
+    (directory / "evaluation.md").write_bytes(report)
+    (directory / "PROVENANCE.json").write_text(json.dumps({
+        "sha256": {live.BUNDLE: row["sha256"]}, "commit": row["commit"], "workflow": {"run_id": "1"},
+        "model": {"requested": "model-a"}}))
+    return row, directory / live.BUNDLE
 
 
 @pytest.mark.parametrize("name, old, new", [
     ("evaluation.md", b"Checks hold: yes", b"Checks hold: Yes"),
-    ("PROVENANCE.json", b'"run_id": "53137612518"', b'"run_id": "53137612519"'),
-    ("PROVENANCE.json", b"claude-haiku-5-5", b"claude-opus-5-6"),
+    ("PROVENANCE.json", b'"run_id": "1"', b'"run_id": "2"'),
+    ("PROVENANCE.json", b"model-a", b"model-b"),
     ("PROVENANCE.json", b"{", b"["),
 ])
-def test_an_altered_file_beside_a_bundle_is_found(copied, name, old, new):
-    row, bundle = copied
+def test_an_altered_file_beside_a_bundle_is_found(made_up, name, old, new):
+    row, bundle = made_up
     assert [status for status, _ in live.files_beside(row, bundle)] == [live.PASSED]
     path = bundle.parent / name
     assert old in path.read_bytes()

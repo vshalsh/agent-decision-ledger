@@ -132,7 +132,7 @@ def check(row: dict, bundle: Path, checkouts: dict[Optional[str], Path], host: s
                         "\n      ".join([f"verify_bundle at {at} exited {done.returncode}", *why])))
     else:
         results.append((UNCHECKED, f"verify_bundle needs commit {at}; given: "
-                        + ", ".join(f"{path} at {commit or 'no commit'}" for commit, path in checkouts.items())))
+                        + (", ".join(f"{path} at {commit or 'no commit'}" for commit, path in checkouts.items()) or "none")))
     try:
         runs, rows, twice = repeated_payments(bundle)
     except (OSError, EOFError, ValueError, KeyError, TypeError, tarfile.TarError) as exc:
@@ -182,7 +182,11 @@ def run(argv: Optional[list[str]], temporary: Path) -> int:
     for row in table["cannot_be_verified"]:
         print(f"{row['run_id']}  {row['model']}\n  not part of this check: {row['reason']}")
     if needed:
-        print("\nNot checked for lack of the code that made the bundles. Check it out and add --checkout for each:")
+        if own:
+            print("\nThis copy lacks commits that made the bundles. In a shallow clone run `git fetch --unshallow`; an unpacked "
+                  "archive has no history,\nso use a clone.", "Or check the commits out elsewhere and name them:")
+        else:
+            print("\nNot checked for lack of the code that made the bundles. Check it out and add --checkout for each:")
     for commit in sorted(needed):
         print(f"  git worktree add --detach ../adl-{commit[:7]} {commit}   # then: --checkout ../adl-{commit[:7]}")
     counts = {status: statuses.count(status) for status in (PASSED, DIFFERS, UNCHECKED)}
