@@ -63,6 +63,9 @@ if [ "$(git -C "$root" rev-parse --show-toplevel 2>/dev/null)" = "$root" ]; then
     commit="$commit with local changes"
     changes=${changes//$'\n'/; }
   fi
+elif [ -e "$root/.git" ] || [ -L "$root/.git" ]; then
+  # Not an archive. Git may be missing, or refuse a checkout that belongs to another user.
+  not_started "$root has a .git, but Git cannot read the checkout"
 elif [ -n "${ADL_SOURCE_COMMIT:-}" ]; then
   commit=$ADL_SOURCE_COMMIT
   if ! [[ $commit =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then

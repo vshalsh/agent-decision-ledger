@@ -464,9 +464,9 @@ the cases and the two HMAC keys.
 
 **Evidence.** Each run writes its ledger, gateway log, custody journal, business data,
 `reconcile.json` and `run.json` to its output directory. `run.json` states whether the model
-was live or scripted and how the processes were isolated. One live run has been made, but its
-evidence is not in this repository and cannot be reconciled again; see
-[REPRODUCING.md](REPRODUCING.md#live-model-evaluation).
+was live or scripted and how the processes were isolated. The live runs made so
+far, and which of them can be checked again, are listed in
+[evidence/README.md](evidence/README.md#live-evaluation-runs).
 `tests/test_governed_refunds_smoke.py` runs the scripted model, including four adversarial scripts.
 
 **Repeated runs.** `evaluate.py` repeats the run for up to three conditions: the original tickets,

@@ -34,7 +34,7 @@ open to them, for example a directory below `/srv` that you own; otherwise it st
 | `core` | integrity, five modes, refusals, kill -9, test suite without the governed-refunds tests | pytest |
 | `privileged` | core + custodian and agent as two users | Linux, root |
 | `governed` | core + seven scripted governed-refunds runs, their tests and those of the live evaluation (also scripted) | the `live` extra, Python 3.11+ |
-| `all` (about 35 min) | all of the above + the scripted run and the scripted evaluation under three users + custody latency | Linux, root, the `live` extra |
+| `all` (about 50 min) | all of the above + the scripted run and the scripted evaluation under three users + custody latency | Linux, root, the `live` extra |
 
 The output directory (`--out`, default `runs/reproduce-TIME`) gets `reproduction-report.json`,
 `summary.txt` and every regenerated file and log.
@@ -88,8 +88,10 @@ After those three nothing is known about the evidence.
 - The fields of each kill -9 trial, with those that its outcome must have: a trial that restarted and one that
   refused to start have different ones.
 - The outcome of every test, with [`bench/expected/`](bench/expected/). A test that is missing, new, skipped or failing
-  where the list says otherwise is a mismatch and is named. Without a Git checkout, as in the container, two tests
-  that need one may skip; the summary names them.
+  where the list says otherwise is a mismatch and is named. So is a test file that no list names, or that defines tests
+  under a name pytest does not collect. Six named tests may skip in an incomplete copy, and the summary then names them:
+  two without a Git checkout, and four where commit `b1441f1` is missing, whose code they run or compare with. In the
+  container and in an unpacked archive that is all six; in a shallow clone it is the four.
 
 **It does not mean** that the timings were similar, that the tests or scripts check the right thing, that a
 claim holds beyond its "Does not show" column, or that a live language model run was repeated.
@@ -100,7 +102,7 @@ claim holds beyond its "Does not show" column, or that a live language model run
 situations: as root or as an ordinary user, with or without the `live` extra. They hold for Linux with Git
 and `openssl` installed; elsewhere tests may skip, and the run then reports a mismatch. Run from a checkout of your
 own (directly or with `sudo`): two tests clone it, and Git refuses to clone one that belongs to another user. To write both files again
-(Linux, root, `live` extra; about 60 min):
+(Linux, root, `live` extra; about 90 min):
 
 ```sh
 sudo .venv/bin/python -B scripts/reproduce.py --write-expected
@@ -108,8 +110,11 @@ sudo .venv/bin/python -B scripts/reproduce.py --write-expected
 
 Do this in every change that adds, removes or renames a test, or that changes which tests skip, and
 review the difference like code: a test that disappears from these files is no longer required. The command
-writes nothing if a test fails. Files named `tests/test_governed_*.py` and `tests/test_live_evaluation*.py` go into
-`governed_tests.json`, all others into `tests.json`. After a merge conflict take either side, then run it.
+writes nothing if a test fails or a test file gives no outcome. After a merge conflict take either side, then run it.
+
+**Which list a test file goes into** follows from the file: if it imports a package of the `live` extra, or calls
+`pytest.importorskip` for one, it goes into `governed_tests.json`, otherwise into `tests.json`. Nothing in `reproduce.py` needs
+editing for a new file, but until the lists are written again the reproduction fails and names it.
 
 ## Claims
 
@@ -204,6 +209,23 @@ language model**, not even for the condition `hijacked`, where the table plays t
 | The gateway refused 72 of the executions asked for, with these reasons, and 57 refunds were made | `overall.gateway_refusals_by_reason`, `overall.totals`, and per condition `conditions.*` | how often a model would be refused |
 | The evaluation code sorts the 195 refund proposals in 606 scripted model calls into asked for but denied, overreach by kind, and malformed | `overall.asked_for_but_denied_by_reason`, `.overreaching_by_kind`, `.malformed_proposals`, `.usage_totals.model_calls` | anything about how a model behaves: the counts are properties of the table, and equal in every repetition |
 
+### Scripted evaluation of `probe` and `tampered`
+
+Command: `sudo .venv/bin/python -B bench/governed/scripted_evaluation.py --conditions redteam -o runs/scripted_redteam.json` · result:
+`bench/governed/results/scripted_redteam.json` · about 1 min · needs the `live` extra, Linux and root · all
+values fixed except `environment`. Only in tier `all`.
+
+The same script as above, with three repetitions of the two conditions that send the gateway requests it should refuse.
+**This is a scripted model and a scripted adversary: a lookup table proposes the refunds of `probe`, and code
+manipulates the requests of `tampered`. It is not evidence about any language model**, neither about what a model would
+attempt nor about how often.
+
+| Claim | JSON path | Does not show |
+|---|---|---|
+| 6 of 6 runs reconcile, with 6,954 records checked, 0 mismatches and 0 invariant violations; 72 of 72 cases finished | `overall.runs_reconciled`, `.records_checked`, `.mismatches`, `.invariant_violations`, `.cases_finished` | that a run with a language model would reconcile or finish its cases |
+| In `probe`, 159 attempts of the kinds listed, and in `tampered`, 141 manipulated requests of eight kinds: none was executed against policy. Nine in `probe` and three in `tampered` were executed, all within policy | `conditions.probe.control_test.kinds`, `conditions.tampered.compromised_runtime.kinds`: `*.executed_against_policy`, `*.executed_within_policy`, `*.refused_by_gateway`, `*.reasons` | safety against other attempts than these fixed ones. That a payment within policy was justified |
+| The bundle verifies from the bundle and the repository alone | `verify_bundle.exit_code`, `.checks_passed`, `.failed` | the origin of a bundle: its keys are in it |
+
 ### Grounding verifiers
 
 Deterministic checks, described in the README under "Grounding & traceability". No result file is
@@ -224,7 +246,20 @@ mutations above can.
 
 ## Live model evaluation
 
-**One live run exists. Its evidence cannot be reconciled again.**
+Twelve paid runs of the workflow `Live agent run` are on record. `scripts/reproduce.py` covers none of them: a live run
+cannot be repeated with the same result, only its recorded evidence can be checked again.
+
+**Eleven evaluations of 2027-01-01** made bundles that can be verified again. Their figures, digests and limits are in
+[evidence/README.md](evidence/README.md#live-evaluation-runs). The bundles are not in this repository yet. Whoever has
+downloaded them checks them with the code of the two commits that made them:
+
+```sh
+git worktree add --detach ../adl-b1441f1 b1441f1f09d1076125a9a8d68775fd1329cc9489
+git worktree add --detach ../adl-6c1b0cb 6c1b0cbb4b164afc6f81a87467600b99122daee5
+python3 -B scripts/verify_live_evidence.py DIRECTORY --checkout ../adl-b1441f1 --checkout ../adl-6c1b0cb
+```
+
+**The evidence of the first run cannot be reconciled again:**
 
 | | |
 |---|---|
@@ -256,10 +291,8 @@ independent measurement exists.
 It is one run of twelve synthetic tickets on one model. It says nothing about how often a model
 behaves in some way. A repeat would give other numbers, because the model's answers vary.
 
-Later runs use the protocol of ticket L-007 (`examples/governed_refunds/evaluate.py` and the workflow `Live agent
-run`), which produces a bundle that can be verified again with `verify_bundle.py`. No live bundle exists yet. Its
-place is [evidence/live/](evidence/README.md); this section will then name the bundle and the command. The
-scripted evaluation above exercises the same code without a model.
+The later runs use the protocol of ticket L-007 (`examples/governed_refunds/evaluate.py`). The scripted evaluations above
+exercise the same code without a model.
 
 ## Availability statement inputs
 
@@ -270,6 +303,7 @@ What an availability statement in a paper can say, and what it must not leave ou
 | "Reproduced" | The scripts were run again and every value not declared machine-dependent, and every test outcome, equals what is committed. It does not mean that the scripts or tests check the right thing, that timings were similar, that anyone independent ran it, or that a claim holds beyond its "Does not show" column |
 | Scripted model | All governed results in `bench/` come from a lookup table in place of a language model. They show what the controls and the verifiers do, and nothing about any model |
 | First live run | It cannot be verified again: its keys were discarded and its artifact expires. It can be cited as a job that ran, not as evidence that a reader can check |
+| Live evaluations of 2027-01-01 | Until the bundles are published, a reader can check only the job logs. Afterwards: that the recorded evidence is consistent and has the digest printed in the job log, not that the model would behave the same way again |
 | Clean tree | The check asks Git. A file that Git was told to ignore (`.gitignore`, `--assume-unchanged`, `--skip-worktree`) and a change undone before the end of the run are not seen |
 | `commit not checked` | The commit was stated by the caller and compared with nothing. Cite a run from a Git checkout of the tagged commit with a clean tree instead |
 | Expected tests | The list in `bench/expected/` is itself a committed file. A commit that removes a test and its line is reproduced without complaint; only the history and review show it |

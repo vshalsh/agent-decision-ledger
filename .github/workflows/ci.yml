@@ -116,13 +116,14 @@ jobs:
   # Reruns the committed evidence and fails if a compared field differs (REPRODUCING.md).
   reproduce:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 180
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0  # four tests use the commit of the paid runs; without it they skip
       - name: In the container, tier governed
         run: scripts/reproduce-in-container.sh governed "$RUNNER_TEMP/reproduction-container"
       - uses: actions/setup-python@v5

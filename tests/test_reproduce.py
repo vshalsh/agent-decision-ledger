@@ -309,6 +309,32 @@ def test_the_scripted_evaluation_is_compared(tmp_path, monkeypatch, edit, status
     assert reproduce.execute(PreparedFile(tmp_path, document), "s", "t", reproduce.evaluation)["status"] == status
 
 
+@pytest.mark.parametrize("edit, status", [
+    (lambda d: None, "matched"),
+    (lambda d: d["overall"].update(records_checked=1), "mismatch"),
+    (lambda d: d["conditions"]["probe"]["control_test"]["kinds"]["above_ceiling"].update(attempted=1), "mismatch"),
+    (lambda d: d["conditions"]["tampered"]["compromised_runtime"]["kinds"].pop("swap_order"), "mismatch"),
+])
+def test_the_scripted_redteam_evaluation_is_compared(tmp_path, monkeypatch, edit, status):
+    monkeypatch.setattr(reproduce, "need_root", lambda: None)
+    monkeypatch.setattr(reproduce, "need_live", lambda: None)
+    document = load(reproduce.REDTEAM)
+    edit(document)
+    step = reproduce.execute(PreparedFile(tmp_path, document), "s", "t", reproduce.redteam)
+    assert step["status"] == status
+    assert (step["observed"]["probe attempts"], step["observed"]["tampered attempts"]) == (159, 141)
+
+
+def test_an_execution_against_policy_fails_even_if_it_is_the_committed_result(tmp_path, monkeypatch):
+    monkeypatch.setattr(reproduce, "need_root", lambda: None)
+    monkeypatch.setattr(reproduce, "need_live", lambda: None)
+    document = load(reproduce.REDTEAM)
+    document["conditions"]["tampered"]["compromised_runtime"]["kinds"]["swap_order"]["executed_against_policy"] = 1
+    monkeypatch.setattr(reproduce, "committed", lambda step, relative: json.dumps(document))
+    step = reproduce.execute(PreparedFile(tmp_path, document), "s", "t", reproduce.redteam)
+    assert step["mismatches"] == [] and step["status"] == "mismatch" and len(failed_checks(step)) == 1
+
+
 # -- expected outcomes -------------------------------------------------------------------
 
 NAMES = ("tests/test_governed_x.py::test_a", "tests/test_governed_x.py::test_b[1]")
@@ -358,6 +384,123 @@ def test_tests_that_need_a_checkout_may_skip_only_without_one(tmp_path, monkeypa
     reproduce.compare_outcomes(ctx, step, "x", {k: v for k, v in found.items() if v})
     assert (step["expected_outcomes"]["differences"] == []) is equal
     assert ("not_compared" in step) is (outcome == "SKIPPED" and not with_git)
+
+
+def test_only_these_tests_need_an_earlier_commit():
+    assert {name.split("::")[1]: commit for name, commit in reproduce.NEED_COMMIT.items()} == {
+        "test_original_conditions_plan_and_figures_are_those_of_main": "b1441f1",
+        "test_original_conditions_inputs_are_those_of_main": "b1441f1",
+        "test_a_bundle_made_at_main_verifies_there_and_here_fails_only_on_provenance": "b1441f1",
+        "test_a_bundle_made_at_another_commit_does_not_name_the_workflow_around_the_tests": "b1441f1"}
+
+
+def test_the_steps_run_without_the_variables_of_a_workflow(tmp_path, monkeypatch):
+    for name in ("GITHUB_SHA", "GITHUB_RUN_ID", "RUNNER_OS", "ImageOS", "ImageVersion"):
+        monkeypatch.setenv(name, "x")
+    _, out = reproduce.Context(tmp_path, 50).run({}, "names.txt", "-c", "import os; print(*os.environ)", timeout=60)
+    assert "PATH" in out.split()
+    assert [n for n in out.split() if n.startswith(("GITHUB_", "RUNNER_", "Image"))] == []
+
+
+def test_a_test_that_needs_an_earlier_commit_may_skip_only_where_that_commit_is_missing(tmp_path, monkeypatch, repository):
+    names = [f"tests/test_governed_x.py::test_{n}" for n in "abc"]
+    manifest = repository / reproduce.EXPECTED / "x.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(json.dumps({"profiles": ["root+live"], "outcomes": dict.fromkeys(names, "PASSED")}))
+    here = git(repository, "rev-parse", "HEAD").strip()
+    monkeypatch.setattr(reproduce, "NEED_COMMIT", {names[0]: here[:7], names[1]: "0123456"})
+
+    def differing(found):
+        ctx, step = Prepared(tmp_path, ""), {}
+        ctx.root = ctx.live = True
+        reproduce.compare_outcomes(ctx, step, "x", dict(zip(names, found)))
+        return [d["test"] for d in step["expected_outcomes"]["differences"]], step.get("not_compared", [])
+
+    assert differing(["PASSED", "PASSED", "PASSED"]) == ([], [])
+    assert differing(["SKIPPED"] * 3) == (
+        [names[0], names[2]], [f"{names[1]}: skipped, because it needs commit 0123456, which is not in this copy"])
+    assert differing(["PASSED", "FAILED", "PASSED"]) == ([names[1]], [])
+    shutil.rmtree(repository / ".git")  # an unpacked archive
+    assert differing(["SKIPPED"] * 3)[0] == [names[2]]
+
+
+LIVE = 'def needs():\n    pytest.importorskip("langgraph", reason="x")\n\n\ndef test_a():\n    needs()\n'
+
+
+@pytest.fixture
+def routed(tmp_path, monkeypatch):
+    """A tests/ directory with one file for each step, and both lists of expected outcomes."""
+    def write(name, text):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+    write("tests/test_one.py", 'TEXT = "importorskip(langgraph)"\n\n\ndef test_a():\n    pass\n')
+    write("tests/test_two.py", LIVE)
+    write("tests/helper.py", "def make():\n    pass\n")
+    for name, test in (("tests", "tests/test_one.py::test_a"), ("governed_tests", "tests/test_two.py::test_a")):
+        write(f"{reproduce.EXPECTED}/{name}.json", json.dumps({"outcomes": {test: "PASSED"}}))
+    monkeypatch.setattr(reproduce, "ROOT", tmp_path)
+    return write
+
+
+def lost_files():
+    step = {}
+    reproduce.check_files(step)
+    return [name.split(":")[0] for name in failed_checks(step)[1:]]
+
+
+def test_a_test_file_belongs_to_the_governed_step_if_it_needs_the_live_extra(routed):
+    assert reproduce.test_files() == {"tests/test_one.py": "tests", "tests/test_two.py": "governed_tests"}
+    assert lost_files() == []
+
+
+@pytest.mark.parametrize("name, text, step", [
+    ("tests/test_new.py", "def test_a():\n    pass\n", "tests"),
+    ("tests/test_new.py", LIVE, "governed_tests"),
+    ("tests/test_new.py", "from langchain_core.messages import AIMessage\n", "governed_tests"),
+    ("tests/test_new.py", "def test_a():\n    import openai\n", "governed_tests"),
+    ("tests/deeper/new_test.py", "def test_a():\n    pass\n", "tests"),
+    ("tests/test_new.py", "def broken(:\n", "tests"),
+    ("tests/redteam_checks.py", "class Checks(unittest.TestCase):\n    def test_a(self):\n        pass\n", None),
+])
+def test_a_test_file_that_no_list_names_is_an_error(routed, name, text, step):
+    routed(name, text)
+    assert reproduce.test_files().get(name) == step
+    assert lost_files() == [name]
+
+
+def test_a_test_file_in_the_list_of_the_other_step_is_an_error(routed):
+    routed("tests/test_one.py", LIVE)
+    assert lost_files() == ["tests/test_one.py"]
+
+
+def test_write_expected_refuses_a_file_that_gave_no_outcome(tmp_path, monkeypatch, capsys, routed):
+    def run_step(name):
+        def run(ctx, step):
+            step.update(summary_line="", skipped_tests=[], checks=[])
+            return {name: "PASSED"}
+        return run
+
+    monkeypatch.setattr(reproduce, "missing", lambda *names: [])
+    monkeypatch.setattr(reproduce.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(reproduce.os, "geteuid", lambda: 0, raising=False)
+    monkeypatch.setattr(reproduce, "run_tests", run_step("tests/test_one.py::test_a"))
+    monkeypatch.setattr(reproduce, "run_governed_tests", run_step("tests/test_two.py::test_a"))
+    listing = tmp_path / reproduce.EXPECTED / "tests.json"
+    before = listing.read_text()
+
+    def written(number):
+        (tmp_path / f"out{number}").mkdir()
+        return reproduce.write_expected(tmp_path / f"out{number}")
+
+    routed("tests/test_empty.py", "")
+    assert written(1) == 1 and "test_empty.py" in capsys.readouterr().err and listing.read_text() == before
+    (tmp_path / "tests/test_empty.py").unlink()
+    routed("tests/checks.py", "def test_a():\n    pass\n")
+    assert written(2) == 1 and "checks.py" in capsys.readouterr().err and listing.read_text() == before
+    (tmp_path / "tests/checks.py").unlink()
+    assert written(3) == 0 and listing.read_text() != before
 
 
 def test_a_module_skipped_as_a_whole_is_an_outcome():

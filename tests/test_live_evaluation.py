@@ -1894,8 +1894,15 @@ def test_known_limit_a_redirect_is_followed_and_not_recorded(endpoint, tmp_path,
 
 
 # ------------------------------------------------------------------ a real checkout and HEAD
+def without_workflow():
+    """The environment without what provenance.py reads from GitHub Actions. It describes the workflow run around
+    the tests, whose commit is not that of another checkout, and the verifier rightly rejects such a bundle."""
+    return {name: value for name, value in os.environ.items()
+            if not name.startswith(("GITHUB_", "RUNNER_")) and name not in ("ImageOS", "ImageVersion")}
+
+
 def in_checkout(where, *command):
-    env = {**os.environ, "PYTHONPATH": str(where), "PYTHONDONTWRITEBYTECODE": "1"}
+    env = {**without_workflow(), "PYTHONPATH": str(where), "PYTHONDONTWRITEBYTECODE": "1"}
     return subprocess.run(list(command), cwd=where, env=env, capture_output=True, text=True, timeout=300)
 
 
@@ -2827,7 +2834,7 @@ def test_sigkill_leaves_no_credential_in_a_console_file(tmp_path, victim):
     temporary.mkdir()
     process = subprocess.Popen(
         [sys.executable, "-B", "-c", LEAKY, str(tmp_path), "--out", str(out)], cwd=ROOT,
-        env={**os.environ, "ADL_LLM_API_KEY": KEY, "TMPDIR": str(temporary)},
+        env={**without_workflow(), "ADL_LLM_API_KEY": KEY, "TMPDIR": str(temporary)},
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     below = []
     try:
