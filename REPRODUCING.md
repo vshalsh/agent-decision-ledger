@@ -287,8 +287,8 @@ latency above and the scripted timings, which are not a benchmark.
 
 `requirements/test.lock` and `requirements/live.lock` pin every direct and transitive
 dependency of the two extras with SHA-256 hashes, for Linux x86_64 and CPython 3.12. The library
-itself has no dependencies. The committed results were produced with CPython 3.13.18 and without the
-lock files. The top-level package versions recorded in the matrix are compared and match.
+itself has no dependencies. The custody and integrity results were produced with CPython 3.13.18 and without the
+lock files; the two governed results with CPython 3.12.3 and the locked versions. The top-level package versions recorded in the matrix are compared and match.
 
 To regenerate them, with [uv](https://docs.astral.sh/uv/) (0.11.32 was used), run the command at the top
 of each file, `live.lock` first, because `test.lock` takes shared versions from it. uv keeps the
