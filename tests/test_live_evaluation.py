@@ -2387,7 +2387,7 @@ def test_the_search_releases_the_console_only_when_it_is_clean(tmp_path):
 
 @LINUX
 def test_the_console_tail_cannot_command_the_runner(tmp_path):
-    from test_live_workflow import bash
+    from test_live_workflow import path_with_python
     console = tmp_path / "live-evaluation" / "console"
     console.mkdir(parents=True)
     hostile = [b"::set-output name=upload::true", b"::add-mask::a", b"::error::x", b"::stop-commands::abc",
@@ -2398,7 +2398,7 @@ def test_the_console_tail_cannot_command_the_runner(tmp_path):
     (console / "standard-r2.log").write_bytes(b"::add-mask::h")
     done = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c",
                            console_script()], cwd=tmp_path, capture_output=True,
-                          env={"PATH": os.environ["PATH"], "RUNNER_TEMP": str(tmp_path)}, timeout=60)
+                          env={"PATH": path_with_python(), "RUNNER_TEMP": str(tmp_path)}, timeout=60)
     assert done.returncode == 0 and not done.stderr, done.stderr
     assert b"\r" not in done.stdout and b"\0" not in done.stdout and done.stdout.isascii()
     printed = done.stdout.decode().split("\n")[:-1]
@@ -2417,7 +2417,7 @@ def console_script():
 @LINUX
 def test_the_cleanup_step_stops_the_evaluation_and_then_takes_over(tmp_path):
     """pgrep, pkill and sudo are replaced, so nothing on this machine is signalled."""
-    from test_live_workflow import bash, script
+    from test_live_workflow import bash, path_with_python, script
     text = script("Take over the output")
     # Safety of this test: every signal the script sends goes through sudo, which is a stub here.
     assert not re.search(r"(?<!sudo )(?<![\w-])(pkill|kill|killall)\b", text) and "/kill" not in text
@@ -2429,7 +2429,7 @@ def test_the_cleanup_step_stops_the_evaluation_and_then_takes_over(tmp_path):
         (stubs / name).write_text(f'#!/bin/sh\necho "{name} $*" >> {log}\n{body}\n')
         (stubs / name).chmod(0o755)
     code, printed, _ = bash("Take over the output", tmp_path, RUNNER_TEMP=str(tmp_path),
-                            PATH=f"{stubs}:{os.environ['PATH']}")
+                            PATH=f"{stubs}:{path_with_python()}")
     assert code == 0, printed
     evaluation, parts = cleanup_patterns()
     assert log.read_text().splitlines() == [

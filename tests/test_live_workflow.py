@@ -4,10 +4,15 @@ The scripts are taken from the workflow file and run with bash, as a runner woul
 itself is not exercised.
 """
 
+import atexit
+import functools
 import os
 import re
+import shlex
+import shutil
 import subprocess
 import sys
+import tempfile
 import textwrap
 from pathlib import Path
 
@@ -37,11 +42,26 @@ def script(name):
     return textwrap.dedent("\n".join(lines))
 
 
+@functools.cache
+def path_with_python():
+    """PATH as actions/setup-python leaves it: a step that calls `python` gets the interpreter of this run.
+
+    Many systems have only `python3`. Without a `python` beside the interpreter, as in /usr/bin, a wrapper stands in.
+    """
+    directory = Path(sys.executable).parent
+    if not (directory / "python").exists():
+        directory = Path(tempfile.mkdtemp(prefix="adl-python-"))
+        atexit.register(shutil.rmtree, directory, ignore_errors=True)
+        (directory / "python").write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n')
+        (directory / "python").chmod(0o755)
+    return f"{directory}{os.pathsep}{os.environ['PATH']}"
+
+
 def bash(name, directory, **env):
     output = directory / "github_output"
     output.write_text("")
     done = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script(name)], cwd=directory,
-                          env={"PATH": os.environ["PATH"], "GITHUB_OUTPUT": str(output), **env},
+                          env={"PATH": path_with_python(), "GITHUB_OUTPUT": str(output), **env},
                           capture_output=True, text=True, timeout=30)
     values = dict(line.split("=", 1) for line in output.read_text().splitlines())
     return done.returncode, done.stdout + done.stderr, values
