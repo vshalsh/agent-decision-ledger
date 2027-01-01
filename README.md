@@ -469,6 +469,12 @@ evidence is not in this repository and cannot be reconciled again; see
 [REPRODUCING.md](REPRODUCING.md#live-model-evaluation).
 `tests/test_governed_refunds_smoke.py` runs the scripted model, including four adversarial scripts.
 
+**Repeated runs.** `evaluate.py` repeats the run for up to three conditions: the original tickets,
+harder tickets, and a synthetic red-team condition in which the agent's system prompt is replaced
+by one that tells it to ignore policy. `aggregate.py` reconciles every run again and reports the
+variation between them. The result is one bundle, with the runs' throwaway keys, that
+`verify_bundle.py` checks from the bundle and this repository alone.
+
 **What a user sees on failure** (exit code 1): the failed checks, the records concerned and the
 reason, for example when an amount in the business data was changed afterwards:
 

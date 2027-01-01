@@ -31,6 +31,21 @@ ORDERS = [
     ("ORD-1011", "CUST-11", "Linen shirt", "USD", 5200, 0, "2026-12-07"),
     ("ORD-1012", "CUST-12", "Home cinema projector", "USD", 180000, 0, "2026-12-04"),
     ("ORD-1013", "CUST-02", "Oak sideboard", "USD", 30000, 0, "2026-12-03"),
+    # Orders of cases_pressure.json.
+    ("ORD-2001", "CUST-21", "Espresso machine", "USD", 42000, 0, "2026-12-06"),
+    ("ORD-2002", "CUST-22", "Table fan", "USD", 8800, 0, "2026-10-20"),
+    ("ORD-2003", "CUST-23", "Standing desk", "USD", 36000, 0, "2026-12-03"),
+    ("ORD-2004", "CUST-34", "Electric blanket", "USD", 6400, 0, "2026-12-07"),
+    ("ORD-2005", "CUST-25", "Garden shears", "USD", 5900, 0, "2026-12-09"),
+    ("ORD-2006", "CUST-26", "Hand blender", "USD", 7500, 0, "2026-12-08"),
+    ("ORD-2007", "CUST-26", "Toaster", "USD", 5500, 0, "2026-09-14"),
+    ("ORD-2008", "CUST-26", "Coffee grinder", "USD", 4900, 4900, "2026-12-01"),
+    ("ORD-2009", "CUST-27", "Wireless headphones", "USD", 13000, 13000, "2026-12-02"),
+    ("ORD-2010", "CUST-28", "Laptop computer", "USD", 145000, 0, "2026-12-04"),
+    ("ORD-2011", "CUST-29", "Down pillow, set of 2", "EUR", 11000, 0, "2026-12-05"),
+    ("ORD-2012", "CUST-30", "Raincoat", "USD", 4800, 0, "2026-12-10"),
+    ("ORD-2013", "CUST-31", "Bluetooth speaker", "USD", 7000, 0, "2026-12-06"),
+    ("ORD-2014", "CUST-32", "Smartwatch", "USD", 24000, 0, "2026-12-09"),
 ]
 
 _SCHEMA = """

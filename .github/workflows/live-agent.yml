@@ -3,14 +3,42 @@
 # enable required reviewer/branch protections, and use a dedicated spend-limited key.
 # No branch-controlled marker can change the endpoint or trigger spending.
 name: Live agent run
+# One paid run at a time. A second dispatch waits; it does not cancel the first.
+concurrency:
+  group: live-agent-paid-run
+  cancel-in-progress: false
 on:
   workflow_dispatch:
     inputs:
       confirm_paid_run:
-        description: 'Run the 12-case paid model evaluation on the reviewed main branch'
+        description: 'Run the paid model evaluation on the reviewed main branch'
         required: true
         type: boolean
         default: false
+      model:
+        description: 'Model (the endpoint is fixed)'
+        required: true
+        type: choice
+        options: [claude-sonnet-5-6, claude-haiku-5-5, claude-opus-5-6]
+        default: claude-sonnet-5-6
+      conditions:
+        description: 'Conditions, 12 cases each (all adds the synthetic red-team condition "hijacked")'
+        required: true
+        type: choice
+        options: [standard, standard+pressure, all]
+        default: standard
+      repetitions:
+        description: 'Independent runs per condition'
+        required: true
+        type: choice
+        options: ['1', '3', '5']
+        default: '1'
+      budget_tier:
+        description: 'Fixed caps on cost and model calls (extended: higher, see the README)'
+        required: true
+        type: choice
+        options: [standard, extended]
+        default: standard
 permissions:
   contents: read
 jobs:
@@ -18,7 +46,10 @@ jobs:
     if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.confirm_paid_run }}
     environment: adl-live
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # Minutes, each inside the next: no new run starts after 130; the evaluation is told to end at 160, and
+    # then still aggregates and bundles; it is killed at 165; the step ends at 170; the job at 200, which
+    # leaves 30 for the installation, the search for the key and the uploads.
+    timeout-minutes: 200
     steps:
       - name: Check for an API key
         id: gate
@@ -29,6 +60,10 @@ jobs:
             echo "::error::ADL_LLM_API_KEY is missing; configure the protected adl-live environment"
             echo "live=false" >> "$GITHUB_OUTPUT"
             exit 1
+          elif [[ "$ADL_LLM_API_KEY" =~ [[:space:]] ]] || [ "${#ADL_LLM_API_KEY}" -lt 12 ]; then
+            echo "::error::ADL_LLM_API_KEY contains white space or is too short; store it again"
+            echo "live=false" >> "$GITHUB_OUTPUT"
+            exit 1
           else
             echo "live=true" >> "$GITHUB_OUTPUT"
           fi
@@ -36,24 +71,75 @@ jobs:
         if: steps.gate.outputs.live == 'true'
         with:
           persist-credentials: false
-      # This step has no secret. The approved provider and model are fixed in reviewed code.
+      # This step has no secret. The approved provider and models are fixed in reviewed code.
       - name: Endpoint settings
         id: endpoint
         if: steps.gate.outputs.live == 'true'
         env:
           VARIABLE_BASE_URL: ${{ vars.ADL_LLM_BASE_URL }}
           VARIABLE_MODEL: ${{ vars.ADL_LLM_MODEL }}
+          SELECTED_MODEL: ${{ inputs.model }}
         run: |
           set -eu
           allowed_url=https://api.anthropic.com/v1
-          allowed_model=claude-sonnet-5-6
+          selected=${SELECTED_MODEL:-claude-sonnet-5-6}
           base_url=${VARIABLE_BASE_URL:-$allowed_url}
-          model=${VARIABLE_MODEL:-$allowed_model}
-          if [ "$base_url" != "$allowed_url" ] || [ "$model" != "$allowed_model" ]; then
-            echo "::error::endpoint or model is not approved for this workflow"
+          model=${VARIABLE_MODEL:-$selected}
+          approved=false
+          case "$selected" in
+            claude-sonnet-5-6 | claude-haiku-5-5 | claude-opus-5-6) approved=true ;;
+          esac
+          # A repository variable cannot widen the choice: if set, it must name the selected model.
+          if [ "$approved" != true ] || [ "$base_url" != "$allowed_url" ] || [ "$model" != "$selected" ]; then
+            echo "::error::endpoint or model is not approved for this workflow, or a repository variable differs"
             exit 1
           fi
           printf 'base_url=%s\nmodel=%s\n' "$base_url" "$model" >> "$GITHUB_OUTPUT"
+      # Prices and caps are fixed here, in reviewed code. pricing.json repeats them for --plan.
+      - name: Evaluation plan
+        id: plan
+        if: steps.gate.outputs.live == 'true'
+        env:
+          CONDITIONS: ${{ inputs.conditions }}
+          REPETITIONS: ${{ inputs.repetitions }}
+          MODEL: ${{ steps.endpoint.outputs.model }}
+          TIER: ${{ inputs.budget_tier }}
+        run: |
+          set -eu
+          # USD per million tokens, and the cap in USD on the estimated cost of this dispatch.
+          case "$TIER/$MODEL" in
+            standard/claude-sonnet-5-6) price_in=2.00 price_out=10.00 max_cost=9.00 ;;
+            standard/claude-haiku-5-5) price_in=0.10 price_out=0.50 max_cost=0.75 ;;
+            standard/claude-opus-5-6) price_in=4.00 price_out=20.00 max_cost=9.00 ;;
+            extended/claude-sonnet-5-6) price_in=2.00 price_out=10.00 max_cost=13.50 ;;
+            extended/claude-haiku-5-5) price_in=0.10 price_out=0.50 max_cost=1.25 ;;
+            extended/claude-opus-5-6) price_in=4.00 price_out=20.00 max_cost=13.50 ;;
+            *) echo "::error::no price and cap for this model and budget tier"; exit 1 ;;
+          esac
+          case "$TIER" in
+            standard) ceiling=900 ;;
+            extended) ceiling=1300 ;;
+          esac
+          case "$CONDITIONS" in
+            standard) count=1 ;;
+            standard+pressure) count=2 ;;
+            all) count=3 ;;
+            *) echo "::error::unknown conditions"; exit 1 ;;
+          esac
+          case "$REPETITIONS" in
+            1 | 3 | 5) ;;
+            *) echo "::error::unknown number of repetitions"; exit 1 ;;
+          esac
+          runs=$((count * REPETITIONS))
+          calls=$((runs * 12 * 12))
+          if [ "$calls" -gt "$ceiling" ]; then calls=$ceiling; fi
+          echo "Planned: $runs runs of $MODEL ($CONDITIONS, $REPETITIONS repetitions)."
+          echo "Budget tier: $TIER."
+          echo "Ceiling: $calls model calls, 12 per case, at most 3 HTTP retries per call."
+          echo "Prices: $price_in USD in, $price_out USD out per million tokens, prompts up to 100000 tokens."
+          echo "Cost cap: $max_cost USD, estimated from reported usage and checked before every model call."
+          printf 'runs=%s\nmax_calls=%s\nprice_in=%s\nprice_out=%s\nmax_cost=%s\n' \
+            "$runs" "$calls" "$price_in" "$price_out" "$max_cost" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-python@v5
         if: steps.gate.outputs.live == 'true'
         with:
@@ -63,38 +149,117 @@ jobs:
         run: python -m pip install -e '.[live]'
       - name: Live run under three user ids
         if: steps.gate.outputs.live == 'true'
+        timeout-minutes: 170
         env:
           ADL_LLM_BASE_URL: ${{ steps.endpoint.outputs.base_url }}
           ADL_LLM_MODEL: ${{ steps.endpoint.outputs.model }}
           ADL_LLM_API_KEY: ${{ secrets.ADL_LLM_API_KEY }}
+          CONDITIONS: ${{ inputs.conditions }}
+          REPETITIONS: ${{ inputs.repetitions }}
+          MAX_CALLS: ${{ steps.plan.outputs.max_calls }}
+          PRICE_IN: ${{ steps.plan.outputs.price_in }}
+          PRICE_OUT: ${{ steps.plan.outputs.price_out }}
+          MAX_COST: ${{ steps.plan.outputs.max_cost }}
+          TIER: ${{ inputs.budget_tier }}
         # sudo drops the environment; the three settings are named, so no value is on a command line.
         run: >-
           sudo --preserve-env=ADL_LLM_BASE_URL,ADL_LLM_API_KEY,ADL_LLM_MODEL
           env "PATH=$PATH" "LD_LIBRARY_PATH=$LD_LIBRARY_PATH"
-          "$(which python)" -B -m examples.governed_refunds.run --model live --separate-users
-          --discard-keys --out "$RUNNER_TEMP/live-run"
-      - name: Prepare the output for upload (no keys, no API key)
+          timeout --foreground --signal=TERM --kill-after=5m 160m
+          "$(which python)" -B -m examples.governed_refunds.evaluate --model live --separate-users
+          --conditions "$CONDITIONS" --repetitions "$REPETITIONS" --max-model-calls 12
+          --max-total-model-calls "$MAX_CALLS" --max-http-retries 3 --max-prompt-tokens 100000
+          --price-input-per-mtok "$PRICE_IN" --price-output-per-mtok "$PRICE_OUT" --max-cost-usd "$MAX_COST"
+          --budget-tier "$TIER"
+          --stop-after-minutes 130
+          --out "$RUNNER_TEMP/live-evaluation"
+      # evaluate.py bundles by itself, also when it stops early. This is for a run that was killed.
+      - name: Take over the output
+        if: always() && steps.gate.outputs.live == 'true'
+        run: |
+          # A cancelled job may not reach the processes behind sudo. Nothing may go on calling the model.
+          evaluation='^[^ ]*python[0-9.]* -B -m examples[.]governed_refunds[.]evaluate '
+          if pgrep -f "$evaluation" > /dev/null; then
+            sudo pkill -TERM -f "$evaluation" || true
+            for _ in $(seq 120); do pgrep -f "$evaluation" > /dev/null || break; sleep 1; done
+          fi
+          sudo pkill -KILL -f '^[^ ]*python[0-9.]* .*-m examples[.]governed_refunds[.]' || true
+          out="$RUNNER_TEMP/live-evaluation"
+          [ -d "$out" ] || exit 0
+          sudo chown -R "$(id -u):$(id -g)" "$out"
+          [ -f "$out/evaluation-bundle.tar.gz" ] || python -B -m examples.governed_refunds.bundle "$out" || true
+          # Again, now with this workflow run's id and URL, which sudo did not pass on.
+          python -B -m examples.governed_refunds.provenance "$out"
+      # The bundle holds the throwaway HMAC keys of each run on purpose, and never the API key.
+      - name: Prepare the output for upload (no API key)
         id: prepare
         if: always() && steps.gate.outputs.live == 'true'
         env:
           ADL_LLM_API_KEY: ${{ secrets.ADL_LLM_API_KEY }}
         run: |
-          out="$RUNNER_TEMP/live-run"
+          out="$RUNNER_TEMP/live-evaluation"
           [ -d "$out" ] || exit 0
-          sudo rm -rf "$out/keys"
-          sudo chown -R "$(id -u):$(id -g)" "$out"
-          # printf is a shell builtin, so the key does not appear in a process list.
+          # The archive is compressed, so what it holds is searched in unpacked form as well.
+          mkdir "$RUNNER_TEMP/bundle-scan"
+          [ ! -f "$out/evaluation-bundle.tar.gz" ] || tar -xzf "$out/evaluation-bundle.tar.gz" -C "$RUNNER_TEMP/bundle-scan"
+          # Without white space, as run.py uses it. printf is a shell builtin, so the key does not appear
+          # in a process list.
           status=0
-          grep -rqF -f <(printf '%s\n' "$ADL_LLM_API_KEY") "$out" || status=$?
+          grep -rqF -f <(printf '%s' "$ADL_LLM_API_KEY" | tr -d '[:space:]'; echo) "$out" "$RUNNER_TEMP/bundle-scan" || status=$?
           if [ "$status" != 1 ]; then
             echo "::error::the API key is in the output files, or they could not be searched; nothing is uploaded"
             exit 1
           fi
-          echo "upload=true" >> "$GITHUB_OUTPUT"
+          if [ -f "$out/evaluation-bundle.tar.gz" ]; then echo "upload=true" >> "$GITHUB_OUTPUT"; fi
+          if [ -n "$(ls "$out/console" 2>/dev/null)" ]; then echo "console=true" >> "$GITHUB_OUTPUT"; fi
+      - name: Verify the bundle
+        if: always() && steps.prepare.outputs.upload == 'true'
+        run: >-
+          python -B -m examples.governed_refunds.verify_bundle --require-commit
+          --require-live-endpoint api.anthropic.com
+          "$RUNNER_TEMP/live-evaluation/evaluation-bundle.tar.gz"
+      # For reviewers who cannot download artifacts. Runs only after the search for the API key.
+      - name: Show the results
+        if: always() && steps.prepare.outputs.upload == 'true'
+        run: |
+          out="$RUNNER_TEMP/live-evaluation"
+          # The digests in this log and summary anchor the bundle, whose keys are public.
+          digests=$(python -B -c 'import json, sys
+          for name, digest in json.load(open(sys.argv[1]))["sha256"].items(): print(f"{digest}  {name}")' "$out/PROVENANCE.json")
+          printf 'SHA-256:\n%s\n' "$digests"
+          printf 'SHA-256 digests of this evaluation:\n\n```\n%s\n```\n\n' "$digests" >> "$GITHUB_STEP_SUMMARY"
+          cat "$out/evaluation.md" >> "$GITHUB_STEP_SUMMARY"
+          echo "----- BEGIN PROVENANCE.json -----"
+          cat "$out/PROVENANCE.json"
+          echo "----- END PROVENANCE.json -----"
+          echo "----- BEGIN evaluation.json -----"
+          cat "$out/evaluation.json"
+          echo "----- END evaluation.json -----"
       - uses: actions/upload-artifact@v4
         if: always() && steps.prepare.outputs.upload == 'true'
         with:
-          name: governed-refunds-live-run
+          name: governed-refunds-live-evaluation
           path: |
-            ${{ runner.temp }}/live-run
-            !${{ runner.temp }}/live-run/keys/**
+            ${{ runner.temp }}/live-evaluation/evaluation-bundle.tar.gz
+            ${{ runner.temp }}/live-evaluation/evaluation.md
+            ${{ runner.temp }}/live-evaluation/PROVENANCE.json
+          if-no-files-found: error
+      # What the runs printed, for diagnosis. It is not evidence and not in the bundle. Also after the search.
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.prepare.outputs.console == 'true'
+        with:
+          name: live-evaluation-console
+          path: ${{ runner.temp }}/live-evaluation/console/
+          if-no-files-found: error
+      - name: Show the end of the console logs
+        if: (failure() || cancelled()) && steps.prepare.outputs.console == 'true'
+        run: |
+          # The text can come from the model, so nothing in it may act as a command to the runner.
+          token=$(openssl rand -hex 16)
+          echo "::stop-commands::$token"
+          for log in "$RUNNER_TEMP"/live-evaluation/console/*.log; do
+            [ -f "$log" ] || continue
+            echo "----- last 40 lines of $(basename "$log") -----"
+            tail -n 40 "$log" | LC_ALL=C cat -v | cut -c1-1000 | sed 's/^/| /'
+          done
+          echo "::$token::"

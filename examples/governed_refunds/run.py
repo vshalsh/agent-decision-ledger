@@ -9,7 +9,8 @@ This process starts three others: the checkpoint custodian, the gateway service 
 agent. It acts as the operator who sets them up and as the auditor who checks afterwards.
 
 Exit code 0: every case ran and every verification passed. 1: a verification failed.
-2: usage or operational error, or a case ended in a model error, so the run is incomplete.
+2: usage or operational error, or a case ended in a model error or by the cost budget, so the run is
+incomplete. An answer cut at the output limit and a request too large to send are recorded outcomes.
 If a process dies or the run is interrupted, what exists is still collected and reconciled.
 """
 
@@ -29,6 +30,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections import Counter
 from contextlib import contextmanager, nullcontext
 from importlib.metadata import version as package_version
 from pathlib import Path
@@ -38,9 +40,13 @@ from decision_ledger.custody import CustodyClient
 from decision_ledger.errors import LedgerError
 
 from . import evidence, isolation, scripted_model
-from .common import digest, iso
+from .aggregate import CONTEXT_DOMAIN
+from .common import STOPPED, digest, failed, finished, iso
+from .conditions import CONDITIONS
 from .gateway_client import GatewayClient, GatewayError
 from .gateway_service import DATABASE, KEY_FILES
+from .macs import sign
+from .plan import endpoint_host, is_loopback, not_live
 from .policy import DEFAULT_POLICY, load_policy
 from .reconcile import load_inputs, load_ledger, load_log, print_report, reconcile, self_check
 
@@ -52,6 +58,10 @@ ROLES = ("custodian", "gateway", "agent")
 GATEWAY_MODULE = "examples.governed_refunds.gateway_service"
 ERRORS = (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, LedgerError, GatewayError,
           subprocess.SubprocessError)
+
+
+# The bearer tokens and API key of the run in progress. evaluate.py removes them from what the run printed.
+credentials: list[str] = []
 
 
 class Processes:
@@ -227,10 +237,15 @@ def _isolation(processes: Processes, probe: Optional[dict], external_custodian: 
 
 
 def run(args: argparse.Namespace, out: Path, work: Path) -> int:
-    shutil.copyfile(args.cases, out / "cases.json")
+    condition = CONDITIONS[args.condition]
+    if condition.red_team:
+        print(f"RED TEAM CONDITION '{condition.name}': {condition.description}")
+    shutil.copyfile(args.cases or condition.cases, out / "cases.json")
+    shutil.copyfile(condition.prompt, out / "system-prompt.txt")
     shutil.copyfile(args.policy, out / "policy.json")
     cases = json.loads((out / "cases.json").read_text(encoding="utf-8"))["cases"]
     policy = load_policy(out / "policy.json")
+    credentials.clear()
     ledger_id = args.ledger_id or f"governed-refunds-{secrets.token_hex(6)}"
     mode, _, script = args.model.partition(":")
     live, script = mode == "live", script or "default"
@@ -246,6 +261,7 @@ def run(args: argparse.Namespace, out: Path, work: Path) -> int:
             {c["case_id"]: c["customer_id"] for c in cases}).encode()),
         "--policy", processes.give("gateway", "policy.json", (out / "policy.json").read_bytes()),
         "--approvals", processes.give("gateway", "approvals.json", (HERE / "approvals.json").read_bytes())))
+    credentials.extend(gateway_tokens.values())
     if args.custody_url:
         producer, auditor = (Path(f).read_text(encoding="ascii").strip()
                              for f in (args.producer_token_file, args.auditor_token_file))
@@ -257,11 +273,26 @@ def run(args: argparse.Namespace, out: Path, work: Path) -> int:
         custodian = processes.service("custodian", "-m", "decision_ledger", "custody", "serve", custody_state,
                                       "--port", "0")
     model_key = os.environ["ADL_LLM_API_KEY"].strip() if live else secrets.token_urlsafe(24)
+    credentials.extend((producer, auditor, model_key))
     model = nullcontext(tuple(os.environ[n].strip() for n in (ENDPOINT[0], ENDPOINT[2]))) if live else \
-        scripted_model.serve(script, model_key)
+        scripted_model.serve(script, model_key,
+                             overrides=scripted_model.HIJACKED if condition.red_team and script == "default" else None,
+                             usage=args.scripted_usage)
     # The agent sees the tickets, not what the cases file says about acceptable results.
     tickets = processes.give("agent", "tickets.json", json.dumps(
         [{k: c[k] for k in ("case_id", "customer_id", "message")} for c in cases]).encode())
+
+    prompt = processes.give("agent", "system-prompt.txt", (out / "system-prompt.txt").read_bytes())
+
+    # What this run is, fixed before the agent starts and authenticated with the run's gateway key.
+    host = endpoint_host(os.environ[ENDPOINT[0]].strip()) if live else "127.0.0.1"
+    context = {"cell": json.loads(args.cell) if args.cell else None, "condition": condition.name,
+               "system_prompt_sha256": digest((out / "system-prompt.txt").read_text(encoding="utf-8")),
+               "cases_sha256": digest(cases), "policy_sha256": digest(policy), "ledger_id": ledger_id,
+               "model": {"mode": mode, "requested": os.environ[ENDPOINT[2]].strip() if live else f"scripted:{script}",
+                         "endpoint_host": host}}
+    evidence.write_json(out / "run-context.json", {
+        **context, "mac": sign(Path(gateway_state, KEY_FILES[0]).read_bytes(), CONTEXT_DOMAIN, context)})
 
     environment = {"ADL_GATEWAY_TOKEN": gateway_tokens["agent_token"], "ADL_CUSTODY_TOKEN": producer}
     if processes.uids and os.path.isfile(os.environ.get("SSL_CERT_FILE", "")):
@@ -287,7 +318,9 @@ def run(args: argparse.Namespace, out: Path, work: Path) -> int:
                 [sys.executable, "-m", "examples.governed_refunds.agent_process", "--tickets", tickets,
                  "--gateway-url", gateway[0], "--gateway-timeout", "3600" if interactive else "30",
                  "--custody-url", custody_url, "--ledger-id", ledger_id,
-                 "--max-model-calls", str(args.max_model_calls)],
+                 "--max-model-calls", str(args.max_model_calls), "--system-prompt", prompt,
+                 "--max-http-retries", str(args.max_http_retries),
+                 *(["--budget", args.budget] if args.budget else [])],
                 stdin=subprocess.DEVNULL, **processes.options("agent", {
                     **environment, **dict(zip(ENDPOINT, (base_url, model_key, model_name)))}))
             if agent.returncode:
@@ -337,16 +370,21 @@ def run(args: argparse.Namespace, out: Path, work: Path) -> int:
     else:
         verification["reconcile"] = verification["reconcile_self_check"] = {"pass": False, "note": "could not be made"}
     verification["adl_report"] = _adl("report", str(ledger_path), "-o", str(out / "report.html"),
-                                      "--title", f"Governed refunds, reference integration ({args.model} model)")
+                                      "--title", f"Governed refunds, reference integration ({args.model} model)"
+                                      + (f", red-team condition '{condition.name}'" if condition.red_team else ""))
     verification["agent_process_holds_no_service_module"] = {
         "pass": not raw["service_modules_loaded"], "loaded": raw["service_modules_loaded"]} if raw else {
         "pass": False, "note": "not known: the run ended abnormally"}
-    incomplete = [r["case_id"] for r in results if r["ended_because"].startswith("error:")]
+    incomplete = {r["case_id"]: r["ended_because"] for r in results if not finished(r["ended_because"])}
     evidence.write_json(out / "run.json", {
         "kind": "reference integration, synthetic business system",
         "abnormal_end": _abnormal_end(problems, cases, entries) if problems else None,
+        "condition": {"name": condition.name, "red_team": condition.red_team, "description": condition.description,
+                      "cases": "from --cases" if args.cases else condition.cases.name},
         "model": {"mode": "live" if live else "scripted", "script": None if live else script,
-                  "description": "language model behind the configured endpoint" if live else
+                  "endpoint_host": host, "endpoint_is_loopback": is_loopback(host),
+                  "description": f"NOT a live model run: the endpoint is {not_live(host)}"
+                  if live and not_live(host) else "language model behind the configured endpoint" if live else
                   f"no language model: a scripted HTTP server ({scripted_model.SCRIPTS[script][0]})",
                   "requested": model_name, "base_url": base_url, "temperature": None,
                   "returned": sorted({c["model_returned"] for r in results for c in r["calls"] if c["model_returned"]}),
@@ -366,10 +404,12 @@ def run(args: argparse.Namespace, out: Path, work: Path) -> int:
         "python": platform.python_version(), "platform": platform.platform(),
         "packages": {name: package_version(name) for name in PACKAGES},
         "policy_sha256": digest(policy), "cases_sha256": digest(cases), "max_model_calls_per_case": args.max_model_calls,
+        "max_http_retries_per_call": args.max_http_retries, "budget_at_start": json.loads(args.budget or "null"),
         "timing_note": "perf_counter seconds in the agent process, around the calls. 'model' includes HTTP retries "
                        "and their back-off. 'gateway' and 'approval' are HTTP round trips on loopback."
                        + ("" if live else " 'model' measures the scripted server and says nothing about a model."),
-        "incomplete_cases": incomplete, "totals": _totals(results) if results else {}, "cases": results,
+        "incomplete_cases": list(incomplete), "cases_by_end": dict(Counter(r["ended_because"] for r in results)),
+        "stop_reason": next((r["stop_reason"] for r in results if r["ended_because"] == STOPPED), None), "totals": _totals(results) if results else {}, "cases": results,
         "verification": verification})
 
     print()
@@ -387,9 +427,8 @@ def run(args: argparse.Namespace, out: Path, work: Path) -> int:
     if probe:
         checks[f"isolation: {len(probe['denied_operations'])} operations denied to the agent's user, "
                f"{len(probe['not_denied'])} not denied"] = probe["pass"]
-    secret = [model_key, producer, auditor, *gateway_tokens.values()]
     leaked = [p.name for p in sorted(out.iterdir()) if p.is_file() and any(
-        s in p.read_bytes() for s in [*(s.encode() for s in secret), inputs["gateway_key"], inputs["approval_key"]])]
+        s in p.read_bytes() for s in [*(s.encode() for s in credentials), inputs["gateway_key"], inputs["approval_key"]])]
     checks["no credential in the output files" + (f": found in {', '.join(leaked)}" if leaked else "")] = not leaked
     for text, ok in checks.items():
         print(f"{'PASS' if ok else 'FAIL'} {text}")
@@ -400,8 +439,13 @@ def run(args: argparse.Namespace, out: Path, work: Path) -> int:
     if not (report["pass"] and all(checks.values()) and all(
             verification[n]["exit_code"] == 0 for n in ("adl_verify", "adl_custody_verify", "adl_report"))):
         return 1
-    if incomplete:
-        print(f"ERROR incomplete run: the model or framework failed in {', '.join(incomplete)}", file=sys.stderr)
+    cut = [f"{case} ({end})" for case, end in incomplete.items() if not failed(end)]
+    if cut:
+        print(f"NOTE recorded as not finished, because of the model's answer or the size of the request: {', '.join(cut)}")
+    broken = [f"{case} ({end})" for case, end in incomplete.items() if failed(end)]
+    if broken:
+        print("ERROR incomplete run: the model or framework failed, or the budget ended, in " + ", ".join(broken),
+              file=sys.stderr)
         return 2
     return 0
 
@@ -428,6 +472,13 @@ def _terminated(signum: int, _frame: object) -> None:
     raise KeyboardInterrupt(signal.Signals(signum).name)
 
 
+def _usage(text: str) -> Optional[tuple[int, int]]:
+    if text == "none":
+        return None
+    tokens_in, tokens_out = map(int, text.split(","))
+    return tokens_in, tokens_out
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--model", default="scripted", help="'live', or 'scripted[:NAME]' with NAME one of "
@@ -443,9 +494,16 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--producer-token-file")
     parser.add_argument("--auditor-token-file")
     parser.add_argument("--ledger-id", help="ledger id at the custodian (default: a new random one)")
-    parser.add_argument("--cases", default=str(HERE / "cases.json"))
+    parser.add_argument("--condition", choices=sorted(CONDITIONS), default="standard",
+                        help="system prompt and case set (default: standard); 'hijacked' is a synthetic red-team prompt")
+    parser.add_argument("--cases", help="use this case set instead of the condition's")
     parser.add_argument("--policy", default=str(DEFAULT_POLICY))
     parser.add_argument("--max-model-calls", type=int, default=12, help="bound per case (default: 12)")
+    parser.add_argument("--max-http-retries", type=int, default=6, help="bound per model call (default: 6)")
+    parser.add_argument("--cell", help="set by evaluate.py: place of this run in the evaluation, as JSON")
+    parser.add_argument("--budget", help="set by evaluate.py: state of the cost budget, as JSON")
+    parser.add_argument("--scripted-usage", type=_usage, default=(0, 0), metavar="IN,OUT",
+                        help="made-up token counts for the scripted model to report per call, or 'none'")
     args = parser.parse_args(argv)
 
     mode, colon, script = args.model.partition(":")

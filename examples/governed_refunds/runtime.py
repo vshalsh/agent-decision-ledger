@@ -102,14 +102,19 @@ class AgentRuntime:
             self._record("observation", f"model:{info['model_returned'] or 'unknown'}",
                          {"event": "model_response", **info})
 
-    def finish_case(self, ended_because: str) -> dict:
-        """Write the terminal record, commit the delta to the custodian, return a summary."""
+    def finish_case(self, ended_because: str, refused_request_bytes: Optional[int] = None) -> dict:
+        """Write the terminal record, commit the delta to the custodian, return a summary.
+
+        ``refused_request_bytes`` is the size of the request that a limit kept from being sent. With it
+        the reason can be computed again from the ledger.
+        """
         with self._lock:
             closed_by = "runtime" if self._claimed is None else "agent"
             self._record("observation", RUNTIME, {
                 "event": "case_closed", "closed_by": closed_by, "ended_because": ended_because,
                 "claimed_outcome": self._claimed, "receipt_ids": [r["receipt_id"] for r in self._executed],
                 "executed_minor": sum(r["amount_minor"] for r in self._executed),
+                **({} if refused_request_bytes is None else {"refused_request_bytes": refused_request_bytes}),
             })
             with self._timed("custody_commit"):
                 commit = self._custody.commit_file(self._ledger_path, self._ledger_id)

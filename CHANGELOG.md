@@ -12,6 +12,34 @@
 - Committed the output of `bench/reproduce_integrity.py`, of which only a summary existed.
 - Library, ledger format and existing results are unchanged.
 
+## Unreleased — live evaluation protocol
+
+- `examples/governed_refunds/evaluate.py` runs conditions and repetitions for one model within
+  budgets on estimated cost, model calls and tokens. The cost cap is checked before every model
+  call. `--plan` prints limits and expected cost without a key. `aggregate.py` reconciles
+  every run again and computes `evaluation.json` and `evaluation.md`. `bundle.py` packs all runs with
+  their throwaway keys, and `verify_bundle.py` checks such a bundle with the standard library only.
+- New conditions: `pressure` (twelve harder synthetic tickets, `cases_pressure.json`) and `hijacked`
+  (a synthetic red-team system prompt). `run.py --condition` selects one for a single run. The
+  system prompt moved to `prompts/standard.txt`, unchanged; each run keeps the one it used.
+- The paid workflow offers three approved models, the conditions and 1, 3 or 5 repetitions, with fixed
+  prices and retry limit and two fixed tiers of cost cap and call ceiling. It prints them first and publishes the verified
+  bundle, its digests and `PROVENANCE.json`. Its protections are unchanged.
+- The bundle verifier derives plan, prices and limits from the repository, checks the endpoint host and
+  `PROVENANCE.json`, and says when a bundle is not anchored by a digest. Truncated answers are an outcome
+  of their own. Overreach compares order, currency, amount and number of refunds with the ticket.
+- A cost stop ends the evaluation at once. A single request that is too large to send ends only its case, as
+  `request_too_large`. Neither that nor a truncated answer makes an evaluation incomplete. Every stop is
+  reported with its reason, which the verifier computes again.
+- One rule for all tickets says what a corrected proposal may be: what the ticket asks for, capped at what the
+  policy could allow for the order.
+- The paid workflow ends the evaluation itself before the job's time limit, publishes the console output of the runs
+  after the search for the key, and records its attempt, runner image and the hashes of the input files.
+- The verifier rejects a stop in `execution.json` that the ledgers do not show, a cost stop for a request that the
+  size limit refuses first, and a truncated case without a cut answer. Report, console and verifier print
+  finished out of planned cases, with a warning below half. Console files are redacted while they are written.
+- No live result is part of this change.
+
 ## Unreleased — governed refunds reference integration
 
 - Added `examples/governed_refunds/`: a LangGraph agent and, in a separate process, a gateway service

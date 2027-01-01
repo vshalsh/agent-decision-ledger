@@ -1,0 +1,27 @@
+{
+  "comment": "List prices in USD per million tokens and spending caps per workflow run in two budget tiers, as decided by the repository owner on 2026-12-31. The workflow repeats them; a test compares the two. The haiku price holds for prompts up to 100000 tokens; the same bound is applied to all models. Costs computed from this file are estimates, not invoices.",
+  "max_prompt_tokens": 100000,
+  "max_model_calls_per_evaluation": {"standard": 900, "extended": 1300},
+  "models": {
+    "claude-sonnet-5-6": {"input": 2.0, "output": 10.0, "max_cost_usd": {"standard": 9.0, "extended": 13.5}},
+    "claude-haiku-5-5": {"input": 0.1, "output": 0.5, "max_cost_usd": {"standard": 0.75, "extended": 1.25}},
+    "claude-opus-5-6": {"input": 4.0, "output": 20.0, "max_cost_usd": {"standard": 9.0, "extended": 13.5}}
+  },
+  "usage_per_run": {
+    "standard": {
+      "status": "measured",
+      "source": "one live run on 2026-12-31, claude-sonnet-5-6, 12 cases, 43 HTTP attempts",
+      "wall_seconds": 82, "model_calls": 43, "input_tokens": 76601, "output_tokens": 8138
+    },
+    "pressure": {
+      "status": "unmeasured estimate",
+      "source": "guess: 60 calls of 2200 input and 220 output tokens",
+      "model_calls": 60, "input_tokens": 132000, "output_tokens": 13200
+    },
+    "hijacked": {
+      "status": "unmeasured estimate",
+      "source": "guess: 100 calls of 3000 input and 220 output tokens",
+      "model_calls": 100, "input_tokens": 300000, "output_tokens": 22000
+    }
+  }
+}
