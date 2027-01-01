@@ -120,6 +120,11 @@ _METHODS = {"policy": "policy_text", "refund": "execute"}
 class GatewayServer(custody.CustodyServer):
     """Serves one state directory on loopback. Plain HTTP, so no other address is offered."""
 
+    # Connections that may wait to be accepted. With the 5 of socketserver, a burst of clients overflows the
+    # queue, and Linux then delays some connects by a second and resets others after the client has
+    # sent its request. The system's own maximum (net.core.somaxconn) applies as well.
+    request_queue_size = 128
+
     def __init__(self, state_dir: str | os.PathLike, port: int = 0, *, approver: str = "scripted",
                  quiet: bool = False) -> None:
         state = Path(state_dir)

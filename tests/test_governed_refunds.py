@@ -22,7 +22,9 @@ import json
 import os
 import shutil
 import signal
+import socket
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
@@ -42,7 +44,7 @@ sys.path.insert(0, str(ROOT))
 
 from decision_ledger import canonical_json, verify_file  # noqa: E402
 from decision_ledger.chain import compute_hash  # noqa: E402
-from examples.governed_refunds import business, isolation, reconcile, run, scripted_model  # noqa: E402
+from examples.governed_refunds import business, gateway_client, isolation, reconcile, run, scripted_model  # noqa: E402
 from examples.governed_refunds import runtime as runtime_module  # noqa: E402
 from examples.governed_refunds.approval import DOMAIN as APPROVAL_DOMAIN  # noqa: E402
 from examples.governed_refunds.approval import scripted_approver  # noqa: E402
@@ -941,8 +943,8 @@ try:
     for i in range(int(sys.argv[5])):
         body = client.refund(action["case_id"], "c%d" % i, action, token)["body"]
         print(json.dumps([body["status"], body.get("receipt", {}).get("receipt_id")]), flush=True)
-except GatewayError:
-    print("gone", flush=True)
+except GatewayError as exc:
+    print("gone", exc, flush=True)
 """
 
 
@@ -964,6 +966,7 @@ def answers_of(clients):
         out, _ = client.communicate(timeout=120)
         assert client.returncode == 0
         lines += out.split("\n")
+    print(*(line for line in lines if line.startswith("gone")), sep="\n")  # shown if the test fails
     return [json.loads(line) for line in lines if line.startswith("[")]
 
 
@@ -1035,6 +1038,109 @@ def test_second_start_under_load_is_refused_and_one_row_is_paid(standalone):
     answers = answers_of(clients)
     assert len(answers) == 240 and [a[0] for a in answers].count("executed") == 1
     assert len(business.dump(state / "business.sqlite")["refunds"]) == 1
+
+
+BURST = """
+import json, sys, time
+from examples.governed_refunds.gateway_client import GatewayClient, GatewayError
+client, action = GatewayClient(sys.argv[1], sys.argv[2]), json.loads(sys.argv[3])
+print("ready", flush=True)
+start = float(sys.stdin.readline())
+for i in range(int(sys.argv[4])):
+    time.sleep(max(0, start + i - time.time() - 0.005))
+    while time.time() < start + i:
+        pass
+    try:
+        body = client.refund(action["case_id"], "c%d" % i, action, None)["body"]
+        print(json.dumps([body["status"], body.get("receipt", {}).get("receipt_id")]))
+    except GatewayError as exc:
+        print("gone", exc)
+print("failed connects:", [trip["failed_connects"] for trip in client.round_trips if "failed_connects" in trip], file=sys.stderr)
+"""
+
+
+def test_a_burst_of_32_clients_loses_no_answer_and_pays_once(standalone):
+    """With the default queue of 5 waiting connections, a burst like this lost about 40% of the answers."""
+    state, tokens, start = standalone
+    _, url = start()
+    action, bursts = make_action("T-01", "ORD-1001", 4500, "USD"), 8
+    clients = [subprocess.Popen([sys.executable, "-c", BURST, url, tokens["agent"], json.dumps(action), str(bursts)],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, cwd=ROOT) for _ in range(32)]
+    for client in clients:
+        assert client.stdout.readline().strip() == "ready"
+    at = time.time() + 0.5
+    for client in clients:
+        client.stdin.write(f"{at}\n")
+        client.stdin.flush()
+    answers = answers_of(clients)
+    assert len(answers) == 32 * bursts
+    assert sorted(a[0] for a in answers) == ["already_executed"] * (32 * bursts - 1) + ["executed"]
+    assert len({a[1] for a in answers}) == 1
+    assert len(business.dump(state / "business.sqlite")["refunds"]) == 1
+    # Each request was handled once: none was lost, and none was sent a second time.
+    assert [s["serial"] for s in business.statement_log(state / "business.sqlite")] == list(range(1, 32 * bursts + 1))
+
+
+def test_client_waits_for_a_gateway_that_is_not_listening_yet(standalone, monkeypatch):
+    monkeypatch.setattr(gateway_client, "CONNECT_BACKOFF_SECONDS", 0.2)  # room for a slow machine
+    state, tokens, start = standalone
+    process, url = start()
+    stop(process)
+    port = int(url.rsplit(":", 1)[1])
+    client, late = GatewayClient(url, tokens["agent"]), []
+
+    def serve():
+        time.sleep(0.02)
+        late.append(GatewayServer(state, port, quiet=True))
+        late[0].serve_forever()
+
+    thread = threading.Thread(target=serve)
+    thread.start()
+    try:
+        assert client.policy("T-01", "c")["body"]["result"]["status"] == "ok"
+    finally:
+        late[0].shutdown()
+        thread.join()
+        late[0].server_close()
+    (trip,) = client.round_trips
+    assert trip["failed_connects"] and set(trip["failed_connects"]) == {"ConnectionRefusedError"}
+    assert len(business.statement_log(state / "business.sqlite")) == 1
+
+
+def test_client_gives_up_on_a_closed_port_after_a_bounded_number_of_attempts(monkeypatch):
+    waits = []
+    monkeypatch.setattr(gateway_client.time, "sleep", waits.append)
+    with socket.socket() as unused:
+        unused.bind(("127.0.0.1", 0))  # bound but not listening: connections are refused
+        client = GatewayClient(f"http://127.0.0.1:{unused.getsockname()[1]}", "token")
+        with pytest.raises(GatewayError, match="unreachable during policy: .*refused.*no connection in 5 attempts"):
+            client.policy("T-01", "c")
+    assert len(waits) == 4 and all(0.025 * 2 ** i <= wait <= 0.05 * 2 ** i for i, wait in enumerate(waits))
+    assert client.round_trips == []
+
+
+def test_client_never_sends_a_request_twice_if_the_connection_breaks():
+    """The gateway may have acted on the request, so this is an error and not a reason to try again."""
+    received = []
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        listener.settimeout(5)
+
+        def serve():
+            with contextlib.suppress(TimeoutError, OSError):
+                while True:
+                    connection, _ = listener.accept()
+                    received.append(connection.recv(65536))
+                    connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                    connection.close()  # a reset
+                    listener.settimeout(1)
+
+        thread = threading.Thread(target=serve)
+        thread.start()
+        with pytest.raises(GatewayError, match="unreachable during refund: .*not sent again"):
+            GatewayClient("http://127.0.0.1:%d" % listener.getsockname()[1], "token").refund(
+                "T-01", "c", make_action("T-01", "ORD-1001", 4500, "USD"), None)
+        thread.join()
+    assert len(received) == 1 and received[0].startswith(b"POST /v1/refund")
 
 
 T07 = make_action("T-07", "ORD-1007", 95000, "USD")
