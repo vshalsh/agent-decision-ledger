@@ -34,7 +34,7 @@ open to them, for example a directory below `/srv` that you own; otherwise it st
 | `core` | integrity, five modes, refusals, kill -9, test suite without the governed-refunds tests | pytest |
 | `privileged` | core + custodian and agent as two users | Linux, root |
 | `governed` | core + seven scripted governed-refunds runs, their tests and those of the live evaluation (also scripted) | the `live` extra, Python 3.11+ |
-| `all` (about 35 min) | all of the above + the scripted run and the scripted evaluation under three users + custody latency | Linux, root, the `live` extra |
+| `all` (about 50 min) | all of the above + the scripted run and the scripted evaluation under three users + custody latency | Linux, root, the `live` extra |
 
 The output directory (`--out`, default `runs/reproduce-TIME`) gets `reproduction-report.json`,
 `summary.txt` and every regenerated file and log.
@@ -102,7 +102,7 @@ claim holds beyond its "Does not show" column, or that a live language model run
 situations: as root or as an ordinary user, with or without the `live` extra. They hold for Linux with Git
 and `openssl` installed; elsewhere tests may skip, and the run then reports a mismatch. Run from a checkout of your
 own (directly or with `sudo`): two tests clone it, and Git refuses to clone one that belongs to another user. To write both files again
-(Linux, root, `live` extra; about 60 min):
+(Linux, root, `live` extra; about 90 min):
 
 ```sh
 sudo .venv/bin/python -B scripts/reproduce.py --write-expected
