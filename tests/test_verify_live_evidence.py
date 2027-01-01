@@ -123,3 +123,98 @@ def test_the_committed_digests_are_those_of_the_table_in_the_readme():
                and row["commit"] in text for row in table["bundles"])
     (first,) = table["cannot_be_verified"]
     assert first["run_id"] in text and first["artifact_zip_sha256"] in text
+
+
+# ------------------------------------------------------------------ the files beside a bundle
+@pytest.fixture
+def copied(tmp_path):
+    """One committed run, copied, with its row of digests.json."""
+    committed_or_skip()
+    row = next(r for r in TABLE["bundles"] if r["run_id"] == "53137612518")
+    shutil.copytree(live.DIGESTS.parent / row["run_id"], tmp_path / row["run_id"])
+    return row, tmp_path / row["run_id"] / live.BUNDLE
+
+
+@pytest.mark.parametrize("name, old, new", [
+    ("evaluation.md", b"Checks hold: yes", b"Checks hold: Yes"),
+    ("PROVENANCE.json", b'"run_id": "53137612518"', b'"run_id": "53137612519"'),
+    ("PROVENANCE.json", b"claude-haiku-5-5", b"claude-opus-5-6"),
+    ("PROVENANCE.json", b"{", b"["),
+])
+def test_an_altered_file_beside_a_bundle_is_found(copied, name, old, new):
+    row, bundle = copied
+    assert [status for status, _ in live.files_beside(row, bundle)] == [live.PASSED]
+    path = bundle.parent / name
+    assert old in path.read_bytes()
+    path.write_bytes(path.read_bytes().replace(old, new))
+    (result,) = live.files_beside(row, bundle)
+    assert result[0] == live.DIFFERS
+
+
+# ------------------------------------------------------------------ the committed bundles of the paid runs
+TABLE = json.loads(live.DIGESTS.read_text(encoding="utf-8"))
+COMMITTED = [row for row in TABLE["bundles"] if row.get("committed")]
+IN_CHECKOUT = (ROOT / ".git").exists()
+
+
+def committed_or_skip():
+    """The container image has neither these files nor .git. In a checkout they must be there."""
+    if not IN_CHECKOUT and not any((live.DIGESTS.parent / row["run_id"]).exists() for row in COMMITTED):
+        pytest.skip("this copy has no recorded live evidence")
+
+
+def test_the_committed_bundles_have_the_digests_from_the_job_logs():
+    committed_or_skip()
+    assert {row["run_id"]: row["sha256"][:8] for row in COMMITTED} == {
+        "53088190451": "b6e7bef6", "53088216398": "a447ff8a", "53137581259": "d06e676b", "53137612518": "7c7fe597"}
+    assert sorted(p.name for p in live.DIGESTS.parent.iterdir() if p.is_dir()) == [r["run_id"] for r in COMMITTED]
+    for row in COMMITTED:
+        directory = live.DIGESTS.parent / row["run_id"]
+        assert sorted(p.name for p in directory.iterdir()) == [
+            "PROVENANCE.json", "PROVENANCE.md", live.BUNDLE, "evaluation.md"]
+        assert sha256((directory / live.BUNDLE).read_bytes()).hexdigest() == row["sha256"]
+        assert live.files_beside(row, directory / live.BUNDLE)[0][0] == live.PASSED
+        note = (directory / "PROVENANCE.md").read_text(encoding="utf-8")
+        listed = next(line for line in (ROOT / "evidence/README.md").read_text(encoding="utf-8").splitlines()
+                      if line.startswith(f"| [{row['run_id']}]"))
+        cost = listed.split(" | ")[-2]
+        assert all(text in note for text in (row["sha256"], row["commit"], row["model"], f"USD {cost},",
+                                             f"/actions/runs/{row['run_id']}"))
+
+
+@pytest.mark.parametrize("commit", ["b1441f1", "6c1b0cb"])
+def test_the_committed_bundles_verify_with_the_code_that_made_them(tmp_path, commit):
+    """Recorded evidence of paid runs, checked again. No model is run."""
+    rows = [row for row in COMMITTED if row["commit"].startswith(commit)]
+    checkout = live.checkout_of(rows[0]["commit"], tmp_path)
+    if checkout is None:
+        pytest.skip(f"commit {commit} is not in this copy of the repository")
+    assert len(rows) == 2 and live.head(checkout) == rows[0]["commit"]
+    for row in rows:
+        results = live.check(row, live.DIGESTS.parent / row["run_id"] / live.BUNDLE, {row["commit"]: checkout},
+                             TABLE["endpoint_host"])
+        assert [status for status, _ in results] == [live.PASSED] * 4, results
+
+
+def test_without_a_directory_only_the_committed_bundles_are_checked(setup, tmp_path, monkeypatch, capsys):
+    """The code comes from the history of the repository, and a commit that is not there is not a pass."""
+    setup()
+    capsys.readouterr()
+    bundle = tmp_path / "bundles" / "1" / live.BUNDLE
+    shutil.move(tmp_path / "bundles" / "1", tmp_path / "1")
+    table = json.loads(live.DIGESTS.read_text())
+    table["bundles"][0]["committed"] = True
+    table["bundles"].append({**table["bundles"][0], "run_id": "2", "committed": False})
+    live.DIGESTS.write_text(json.dumps(table))
+    assert not bundle.exists()
+    monkeypatch.setattr(live, "ROOT", tmp_path / "checkout")
+    monkeypatch.setattr(live, "repeated_payments", lambda path: (1, 1, []))
+    before = git(tmp_path / "checkout", "worktree", "list")
+    assert live.main([]) == 0
+    out = capsys.readouterr().out
+    assert "RESULT all bundles verified" in out and "1 other runs: 2" in out and "runs no language model" in out
+    assert git(tmp_path / "checkout", "worktree", "list") == before  # the repository was only read
+    table["bundles"][0]["commit"] = "c" * 40
+    live.DIGESTS.write_text(json.dumps(table))
+    assert live.main([]) == 3
+    assert "RESULT incomplete" in capsys.readouterr().out
