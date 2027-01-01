@@ -320,7 +320,9 @@ def test_the_scripted_redteam_evaluation_is_compared(tmp_path, monkeypatch, edit
     monkeypatch.setattr(reproduce, "need_live", lambda: None)
     document = load(reproduce.REDTEAM)
     edit(document)
-    assert reproduce.execute(PreparedFile(tmp_path, document), "s", "t", reproduce.redteam)["status"] == status
+    step = reproduce.execute(PreparedFile(tmp_path, document), "s", "t", reproduce.redteam)
+    assert step["status"] == status
+    assert (step["observed"]["probe attempts"], step["observed"]["tampered attempts"]) == (159, 141)
 
 
 def test_an_execution_against_policy_fails_even_if_it_is_the_committed_result(tmp_path, monkeypatch):
