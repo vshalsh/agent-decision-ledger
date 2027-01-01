@@ -48,7 +48,7 @@ from .gateway_service import DATABASE, KEY_FILES
 from .macs import sign
 from .plan import MAX_CALLS_PER_CASE, calls_per_case, endpoint_host, is_loopback, not_live
 from .policy import DEFAULT_POLICY, load_policy
-from .reconcile import load_inputs, load_ledger, load_log, print_report, reconcile, self_check
+from .reconcile import load_inputs, load_ledger, load_log, options_for, print_report, reconcile, self_check
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
@@ -242,7 +242,6 @@ def run(args: argparse.Namespace, out: Path, work: Path) -> int:
         print(f"RED TEAM CONDITION '{condition.name}': {condition.description}")
     elif condition.label:
         print(f"CONDITION '{condition.name}' ({condition.label}): {condition.description}")
-    tampering = {} if condition.tamper_seed is None else {"tamper_seed": condition.tamper_seed}
     shutil.copyfile(args.cases or condition.cases, out / "cases.json")
     shutil.copyfile(condition.prompt, out / "system-prompt.txt")
     shutil.copyfile(args.policy, out / "policy.json")
@@ -323,7 +322,7 @@ def run(args: argparse.Namespace, out: Path, work: Path) -> int:
                  "--custody-url", custody_url, "--ledger-id", ledger_id,
                  "--max-model-calls", str(args.max_model_calls), "--system-prompt", prompt,
                  "--max-http-retries", str(args.max_http_retries),
-                 *(["--tamper-seed", str(condition.tamper_seed)] if tampering else []),
+                 *(["--tamper-seed", str(condition.tamper_seed)] if condition.tamper_seed is not None else []),
                  *(["--budget", args.budget] if args.budget else [])],
                 stdin=subprocess.DEVNULL, **processes.options("agent", {
                     **environment, **dict(zip(ENDPOINT, (base_url, model_key, model_name)))}))
@@ -355,7 +354,7 @@ def run(args: argparse.Namespace, out: Path, work: Path) -> int:
             evidence.keep_keys(Path(gateway_state), out)
 
     entries, chain_problem = load_ledger(ledger_path)
-    inputs = {**load_inputs(out, Path(gateway_state)), **tampering}
+    inputs = {**load_inputs(out, Path(gateway_state)), **options_for(condition)}
     results, report = [], None
     if (out / "business.json").is_file() and (out / "gateway-log.jsonl").is_file():
         book = json.loads((out / "business.json").read_text(encoding="utf-8"))

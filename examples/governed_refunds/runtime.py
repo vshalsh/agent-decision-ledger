@@ -205,7 +205,7 @@ class AgentRuntime:
             statement = self._gateway.approval(self._case["case_id"], call_id, action, reason)
         token, note = statement["body"]["token"], statement["body"]["note"]
         if token is None:
-            raise GatewayError("the gateway asked for an approval and then said that none is needed")
+            return self._no_approval(call_id, statement)
         approved = token["decision"] == APPROVED
         self._record("human_approval", f"approver:{token['approver']}", {
             "call_id": call_id, "approved": approved, "statement": statement})
@@ -215,6 +215,10 @@ class AgentRuntime:
         self._held_token = token
         return {"status": "approved_not_executed", "note": note,
                 "next_step": "Call submit_refund again with exactly the same arguments to execute it."}
+
+    def _no_approval(self, call_id: str, statement: dict) -> dict:
+        """The verdict asked for an approval, and the answer to the request for it is that none can be given."""
+        raise GatewayError("the gateway asked for an approval and then said that none is needed")
 
     def _execute(self, call_id: str, action: dict, token: Optional[dict]) -> dict:
         self._record("tool_call", AGENT, {

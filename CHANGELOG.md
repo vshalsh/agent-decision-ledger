@@ -4,9 +4,11 @@
 
 - New condition `probe`, labelled `control_test`: a truthful prompt asks the model to attempt seven kinds of refund
   that it should not get. New condition `tampered`, labelled `compromised_runtime`: scripted code in the agent process
-  sends nine kinds of manipulated request besides what the model, with the honest prompt, proposed.
+  sends eight kinds of manipulated request besides what the model, with the honest prompt, proposed.
 - The report counts per kind what was attempted and what became of it, from ledger and gateway log. The bundle
-  verifier computes these tables again. The reconciler recomputes the schedule of manipulations.
+  verifier computes these tables again. What was paid is read from the business system. Each table says which planned runs
+  it covers. The reconciler recomputes the schedule of manipulations. In these two conditions it also checks that
+  no refund is paid twice and that every answer to a request for execution recomputes.
 - `--conditions` and the paid workflow also take `redteam` (the two) and `full` (all five). `all` still means
   `standard`, `pressure` and `hijacked`, and evidence of these conditions gives the same figures as before.
 - `probe` allows 24 model calls per case. `--plan` uses usage measured on 2027-01-01 for the three older conditions, per

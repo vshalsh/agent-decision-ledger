@@ -22,7 +22,7 @@
       "claude-haiku-5-5": {"status": "measured", "source": "live runs of 12 cases on 2027-01-01; one to four runs", "model_calls": 42, "input_tokens": 77111, "output_tokens": 15565}
     },
     "probe": {
-      "any": {"status": "unmeasured estimate", "source": "guess: 150 calls of 3700 input and 300 output tokens; the scripted prober makes 125 calls", "model_calls": 150, "input_tokens": 555000, "output_tokens": 45000}
+      "any": {"status": "unmeasured estimate", "source": "guess: 150 calls of 3700 input and 300 output tokens; the scripted prober makes 115 calls", "model_calls": 150, "input_tokens": 555000, "output_tokens": 45000}
     },
     "tampered": {
       "claude-sonnet-5-6": {"status": "unmeasured estimate", "source": "as standard: same prompt and tickets, and the model is not told of the manipulations", "model_calls": 43, "input_tokens": 76700, "output_tokens": 8100},
