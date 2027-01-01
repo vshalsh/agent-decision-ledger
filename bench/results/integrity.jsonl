@@ -1,0 +1,8 @@
+{"original_entries": 264, "head": "14d61bd13f4b0b416d11d0c2ea5ee1101165fcc1204387bb6388c494c0210282", "bytes": 123790, "independent_original": [true, null], "mutations": 528, "detected": 528, "localized": 528, "independent_localized": 528, "reasons": {"hash_mismatch": 94, "malformed_line": 433, "sequence_gap": 1}}
+{"case": "delete_entry_100", "chain": {"ok": false, "verified": 99, "first_break": 100, "reason": "sequence_gap"}, "anchored": {"exit_code": 1, "status": "tampered"}}
+{"case": "swap_entries_100_101", "chain": {"ok": false, "verified": 99, "first_break": 100, "reason": "sequence_gap"}, "anchored": {"exit_code": 1, "status": "tampered"}}
+{"case": "delete_final_64", "chain": {"ok": true, "verified": 200, "first_break": null, "reason": null}, "anchored": {"exit_code": 1, "status": "expectation_failed"}}
+{"case": "empty", "chain": {"ok": true, "verified": 0, "first_break": null, "reason": null}, "anchored": {"exit_code": 1, "status": "expectation_failed"}}
+{"case": "partial_final_entry", "chain": {"ok": false, "verified": 263, "first_break": 264, "reason": "malformed_line"}, "anchored": {"exit_code": 1, "status": "tampered"}}
+{"case": "recompute_chain_after_edit", "chain": {"ok": true, "verified": 264, "first_break": null, "reason": null}, "anchored": {"exit_code": 1, "status": "expectation_failed"}}
+{"case": "report_fidelity", "rows": 264, "exact_rows": true, "kinds": {"observation": 35, "tool_call": 95, "tool_result": 95, "decision": 33, "human_approval": 6}}

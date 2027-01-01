@@ -3,16 +3,24 @@
 Scripts behind the checkpoint custodian claims. Standard library only; each writes one JSON
 document to stdout, and the committed outputs are in `results/`. All inputs are synthetic.
 
-Run from the repository root, at a clean checkout:
+To rerun them and compare with the committed results, use `scripts/reproduce.py`
+([REPRODUCING.md](../../REPRODUCING.md)). It never overwrites a committed file.
+
+To run them one by one, from the repository root at a clean checkout, with the virtual environment of
+REPRODUCING.md, "One command". The output goes to `runs/`, which Git ignores:
 
 ```sh
-export PYTHONDONTWRITEBYTECODE=1
-python bench/custody/five_modes.py > bench/custody/results/five_modes.json
-python bench/custody/refusals.py   > bench/custody/results/refusals.json
-sudo python3 bench/custody/privsep.py > bench/custody/results/privsep.json   # Linux, root
-python bench/custody/kill9.py      > bench/custody/results/kill9.json        # 50 trials, seed 1
-python bench/custody/latency.py    > bench/custody/results/latency.json      # about 2 minutes here
+mkdir -p runs/custody
+.venv/bin/python -B bench/custody/five_modes.py   > runs/custody/five_modes.json
+.venv/bin/python -B bench/custody/refusals.py     > runs/custody/refusals.json
+sudo .venv/bin/python -B bench/custody/privsep.py > runs/custody/privsep.json   # Linux, root
+.venv/bin/python -B bench/custody/kill9.py        > runs/custody/kill9.json     # 50 trials, seed 1
+.venv/bin/python -B bench/custody/latency.py      > runs/custody/latency.json   # about 2 minutes here
 ```
+
+To replace a committed result, copy one of these files over it, only after its command exited 0
+and the difference was reviewed. Redirecting straight into `results/` would empty the committed file before
+the script starts, also if it then fails.
 
 Each exits non-zero if a check it makes fails (`latency.py` makes no timing check).
 
@@ -26,9 +34,9 @@ Each exits non-zero if a check it makes fails (`latency.py` makes no timing chec
 | `container_check.py` | Commit, verify and replay against a custodian elsewhere; CI runs it against the image from `Dockerfile` |
 
 Two further files are test logs rather than script output:
-`results/pytest_test_custody.txt` (`python -m pytest tests/test_custody.py -v -rs`, which
+`results/pytest_test_custody.txt` (`pytest tests/test_custody.py -v -rs`, which
 covers restart and journal tampering) and `results/pytest_full_suite.txt` (the last line of
-`python -m pytest -q -rs` under each of CPython 3.10 to 3.13). Both ran as root on Linux. The custody log is from commit `d862343`; the per-version
+`pytest -q -rs` under each of CPython 3.10 to 3.13). Both ran as root on Linux. The custody log is from commit `d862343`; the per-version
 full-suite lines are from `83b6ee7`, with a CPython 3.13 rerun at `d862343` appended.
 macOS was not run locally; it runs in CI.
 

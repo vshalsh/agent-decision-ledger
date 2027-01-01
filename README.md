@@ -156,8 +156,8 @@ and needs no CDN. It contains:
 - entries after a break flagged `UNVERIFIED`, and malformed lines shown with their raw bytes;
 - kind filters that use a small inline script. Without the script, everything is shown.
 
-Its colours come from `DESIGN_TOKENS.md` and no others are used. A print stylesheet swaps to
-a light background.
+Its colours come from the palette at the top of `decision_ledger/report.py` and no others are
+used. A print stylesheet swaps to a light background.
 
 ## Ledger format
 
@@ -271,9 +271,9 @@ from the raw ledger bytes.
 - *Tamper detection:* changing any single byte must be detected, and the error must name the
   seq of the line that contains that byte. The smoke tests flip 25 random single bits in the
   264-entry demo ledger. During development, every byte of a 26-entry ledger was mutated
-  with four XOR masks (48,936 mutations), and all of them were caught at the correct seq. The
-  test seat's `tests/test_grounding.py::test_chain_recompute` covers the ≥20-mutation sample
-  from the brief.
+  with four XOR masks (48,936 mutations), and all of them were caught at the correct seq; no
+  script or output of that run is in the repository. The test seat's
+  `tests/test_grounding.py::test_chain_recompute` covers the ≥20-mutation sample from the brief.
 
 **2. Report-fidelity verifier.** The HTML report must match the JSONL file it was rendered
 from.
@@ -464,9 +464,10 @@ the cases and the two HMAC keys.
 
 **Evidence.** Each run writes its ledger, gateway log, custody journal, business data,
 `reconcile.json` and `run.json` to its output directory. `run.json` states whether the model
-was live or scripted and how the processes were isolated. No live run is included in this
-repository yet. `tests/test_governed_refunds_smoke.py` runs the scripted model, including four
-adversarial scripts.
+was live or scripted and how the processes were isolated. One live run has been made, but its
+evidence is not in this repository and cannot be reconciled again; see
+[REPRODUCING.md](REPRODUCING.md#live-model-evaluation).
+`tests/test_governed_refunds_smoke.py` runs the scripted model, including four adversarial scripts.
 
 **Repeated runs.** `evaluate.py` repeats the run for up to three conditions: the original tickets,
 harder tickets, and a synthetic red-team condition in which the agent's system prompt is replaced
@@ -508,6 +509,20 @@ FAIL reconcile: 432 records checked, 5 mismatches, 3 refunds
 - Authenticated actor identities, policy enforcement, automatic redaction, encryption
 - Real-time streaming and OpenTelemetry export (candidates for v2)
 - Windows support (needs a non-`fcntl` lock)
+
+## Reproducing the evidence
+
+[REPRODUCING.md](REPRODUCING.md) lists each claim with its command, its committed result, and
+what it does not show. One command reruns the scripts, compares every value that does not
+depend on the machine, and compares the outcome of every test with a committed list:
+
+```sh
+scripts/reproduce-in-container.sh             # with Docker
+python3 scripts/reproduce.py --tier core      # without; needs only pytest
+```
+
+It exits 0 only if every step ran in full on a clean tree and nothing differed; the other codes are
+explained [there](REPRODUCING.md#what-reproduced-means-and-does-not-mean).
 
 ## Development
 

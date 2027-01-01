@@ -15,6 +15,25 @@
   model, and marks the rest as estimates.
 - No live result of the new conditions is part of this change.
 
+## Unreleased — reproducibility package
+
+- Added `scripts/reproduce.py`, which reruns the evidence scripts and compares every field that
+  is not declared machine-dependent with the committed results; `REPRODUCING.md` maps claims to
+  commands and results. Added hashed lock files, a container recipe, a CI job, citation and
+  archive metadata, and `docs/RELEASE.md`.
+- `reproduce.py` compares the outcome of every test with `bench/expected/`, checks that fields it does
+  not compare still exist in the same structure, and has separate statuses and exit codes for
+  a reduced run, a modified tree and an unknown commit.
+- Committed the output of `bench/reproduce_integrity.py`, of which only a summary existed.
+- The comparison also requires that a value that is not compared keeps its JSON type, and that each kill -9 trial has exactly the
+  fields of its outcome. The container wrapper has exit code 12 for an output path that cannot be created, and
+  passes on a commit stated in `ADL_SOURCE_COMMIT` when it runs in an unpacked archive.
+- New `bench/governed/scripted_evaluation.py` and its committed result: the scripted evaluation (three conditions, three
+  repetitions) and the verification of its bundle, compared in tier `all`.
+- Regenerated `bench/governed/results/scripted_matrix.json`: temperature is `null` instead of `0`, and two
+  fields on the endpoint are new. No count changed.
+- Library, ledger format and the other existing results are unchanged.
+
 ## Unreleased — live evaluation protocol
 
 - `examples/governed_refunds/evaluate.py` runs conditions and repetitions for one model within
