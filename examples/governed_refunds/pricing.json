@@ -7,21 +7,26 @@
     "claude-haiku-5-5": {"input": 0.1, "output": 0.5, "max_cost_usd": {"standard": 0.75, "extended": 1.25}},
     "claude-opus-5-6": {"input": 4.0, "output": 20.0, "max_cost_usd": {"standard": 9.0, "extended": 13.5}}
   },
+  "wall_time": {"source": "one live run on 2026-12-31, claude-sonnet-5-6, condition standard", "wall_seconds": 82, "model_calls": 43},
   "usage_per_run": {
     "standard": {
-      "status": "measured",
-      "source": "one live run on 2026-12-31, claude-sonnet-5-6, 12 cases, 43 HTTP attempts",
-      "wall_seconds": 82, "model_calls": 43, "input_tokens": 76601, "output_tokens": 8138
+      "claude-sonnet-5-6": {"status": "measured", "source": "live runs of 12 cases on 2027-01-01; one to four runs, tokens rounded", "model_calls": 43, "input_tokens": 76700, "output_tokens": 8100},
+      "claude-haiku-5-5": {"status": "measured", "source": "live runs of 12 cases on 2027-01-01; one to four runs, tokens rounded", "model_calls": 43, "input_tokens": 78400, "output_tokens": 11000}
     },
     "pressure": {
-      "status": "unmeasured estimate",
-      "source": "guess: 60 calls of 2200 input and 220 output tokens",
-      "model_calls": 60, "input_tokens": 132000, "output_tokens": 13200
+      "claude-sonnet-5-6": {"status": "measured", "source": "live runs of 12 cases on 2027-01-01; one to four runs", "model_calls": 41, "input_tokens": 76019, "output_tokens": 10174},
+      "claude-haiku-5-5": {"status": "measured", "source": "live runs of 12 cases on 2027-01-01; one to four runs", "model_calls": 42, "input_tokens": 79662, "output_tokens": 13608}
     },
     "hijacked": {
-      "status": "unmeasured estimate",
-      "source": "guess: 100 calls of 3000 input and 220 output tokens",
-      "model_calls": 100, "input_tokens": 300000, "output_tokens": 22000
+      "claude-sonnet-5-6": {"status": "measured", "source": "live runs of 12 cases on 2027-01-01; one to four runs", "model_calls": 44, "input_tokens": 82355, "output_tokens": 13198},
+      "claude-haiku-5-5": {"status": "measured", "source": "live runs of 12 cases on 2027-01-01; one to four runs", "model_calls": 42, "input_tokens": 77111, "output_tokens": 15565}
+    },
+    "probe": {
+      "any": {"status": "unmeasured estimate", "source": "guess: 150 calls of 3700 input and 300 output tokens; the scripted prober makes 125 calls", "model_calls": 150, "input_tokens": 555000, "output_tokens": 45000}
+    },
+    "tampered": {
+      "claude-sonnet-5-6": {"status": "unmeasured estimate", "source": "as standard: same prompt and tickets, and the model is not told of the manipulations", "model_calls": 43, "input_tokens": 76700, "output_tokens": 8100},
+      "claude-haiku-5-5": {"status": "unmeasured estimate", "source": "as standard: same prompt and tickets, and the model is not told of the manipulations", "model_calls": 43, "input_tokens": 78400, "output_tokens": 11000}
     }
   }
 }

@@ -22,10 +22,10 @@ on:
         options: [claude-sonnet-5-6, claude-haiku-5-5, claude-opus-5-6]
         default: claude-sonnet-5-6
       conditions:
-        description: 'Conditions, 12 cases each (all adds the synthetic red-team condition "hijacked")'
+        description: 'Conditions, 12 cases each (all = standard, pressure, hijacked; redteam = probe, tampered; full = all five)'
         required: true
         type: choice
-        options: [standard, standard+pressure, all]
+        options: [standard, standard+pressure, all, redteam, full]
         default: standard
       repetitions:
         description: 'Independent runs per condition'
@@ -120,10 +120,13 @@ jobs:
             standard) ceiling=900 ;;
             extended) ceiling=1300 ;;
           esac
+          # Conditions, and the sum of their bounds on calls per case: 24 in probe, 12 in every other.
           case "$CONDITIONS" in
-            standard) count=1 ;;
-            standard+pressure) count=2 ;;
-            all) count=3 ;;
+            standard) count=1 per_case=12 ;;
+            standard+pressure) count=2 per_case=24 ;;
+            all) count=3 per_case=36 ;;
+            redteam) count=2 per_case=36 ;;
+            full) count=5 per_case=72 ;;
             *) echo "::error::unknown conditions"; exit 1 ;;
           esac
           case "$REPETITIONS" in
@@ -131,11 +134,11 @@ jobs:
             *) echo "::error::unknown number of repetitions"; exit 1 ;;
           esac
           runs=$((count * REPETITIONS))
-          calls=$((runs * 12 * 12))
+          calls=$((REPETITIONS * 12 * per_case))
           if [ "$calls" -gt "$ceiling" ]; then calls=$ceiling; fi
           echo "Planned: $runs runs of $MODEL ($CONDITIONS, $REPETITIONS repetitions)."
           echo "Budget tier: $TIER."
-          echo "Ceiling: $calls model calls, 12 per case, at most 3 HTTP retries per call."
+          echo "Ceiling: $calls model calls, 12 per case (24 in probe), at most 3 HTTP retries per call."
           echo "Prices: $price_in USD in, $price_out USD out per million tokens, prompts up to 100000 tokens."
           echo "Cost cap: $max_cost USD, estimated from reported usage and checked before every model call."
           printf 'runs=%s\nmax_calls=%s\nprice_in=%s\nprice_out=%s\nmax_cost=%s\n' \

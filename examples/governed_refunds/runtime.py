@@ -185,6 +185,7 @@ class AgentRuntime:
         if problem:
             return self._reject(call_id, "submit_refund", problem)
 
+        self._accepted(call_id, action)
         case = self._case["case_id"]
         with self._timed("gateway"):
             statement = self._gateway.verdict(case, call_id, action)
@@ -195,6 +196,9 @@ class AgentRuntime:
             if token is None:
                 return self._ask_approval(call_id, action, raw_text(reason))
         return self._execute(call_id, action, token)
+
+    def _accepted(self, call_id: str, action: dict) -> None:
+        """Called for each proposal that goes on to the gateway. Only TamperingRuntime does anything here."""
 
     def _ask_approval(self, call_id: str, action: dict, reason: str) -> dict:
         with self._timed("approval"):

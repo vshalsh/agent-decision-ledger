@@ -40,21 +40,24 @@ from typing import Any, BinaryIO, Iterator, Optional
 
 from . import aggregate, evidence, isolation, provenance, run, scripted_model
 from .bundle import BUNDLE, MANIFEST, create
-from .conditions import CONDITIONS
+from .conditions import CONDITIONS, GROUPS
 from .common import (FLOOR_INPUT_TOKENS, MAX_OUTPUT_TOKENS, REQUEST_TOO_LARGE, STOPPED, TRUNCATED, Budget, Redactor, failed,
                      finished, iso)
-from .plan import (CEILINGS, MAX_RETRIES, PRICING, TOKENS_PER_CALL, case_count, cells, endpoint_host, not_live,
-                   plan_problems)
+from .plan import (CEILINGS, MAX_CALLS_PER_CASE, MAX_RETRIES, PRICING, TOKENS_PER_CALL, calls_per_case, case_count, cells,
+                   endpoint_host, not_live, own_bounds, plan_problems)
 from .reconcile import load_abnormal_end, load_ledger
 
 MIN_API_KEY = 12  # the workflow checks the same
 CONSOLE = "console"  # what the runs printed; not in the bundle
 
 
+CHOICES = "; ".join(f"'{group}' ({', '.join(names)})" for group, names in GROUPS.items()) + "; or names joined by '+'"
+
+
 def _conditions(text: str) -> list[str]:
-    names = list(CONDITIONS) if text == "all" else text.split("+")
+    names = list(GROUPS.get(text) or text.split("+"))
     if len(set(names)) != len(names) or not set(names) <= set(CONDITIONS):
-        raise argparse.ArgumentTypeError("'all', or names joined by '+': " + ", ".join(CONDITIONS))
+        raise argparse.ArgumentTypeError(CHOICES)
     return [name for name in CONDITIONS if name in names]
 
 
@@ -84,7 +87,7 @@ def make_plan(args: argparse.Namespace) -> dict:
         "conditions": args.conditions, "repetitions": args.repetitions,
         "isolation": "separate_users" if args.separate_users else "same_user",
         "budget_tier": args.budget_tier,
-        "limits": {"max_model_calls_per_case": args.max_model_calls, "worst_case_model_calls": worst,
+        "limits": {"max_model_calls_per_case": args.max_model_calls, **own_bounds(args.conditions), "worst_case_model_calls": worst,
                    "max_total_model_calls": min(worst, ceiling) if args.max_total_model_calls is None else args.max_total_model_calls,
                    "max_total_tokens": worst * TOKENS_PER_CALL if args.max_total_tokens is None else
                    args.max_total_tokens,
@@ -151,7 +154,7 @@ def _one_run(args: argparse.Namespace, plan: dict, cell: dict, out: Path, budget
     """
     command = ["--model", args.model, "--condition", cell["condition"], "--out", str(out),
                "--cell", json.dumps(aggregate.place(plan, cell)),
-               "--max-model-calls", str(args.max_model_calls), "--max-http-retries", str(args.max_http_retries),
+               "--max-model-calls", str(calls_per_case(cell["condition"], args.max_model_calls)), "--max-http-retries", str(args.max_http_retries),
                "--scripted-usage", ",".join(map(str, args.scripted_usage)) if args.scripted_usage else "none",
                *(["--budget", json.dumps(budget.to_dict())] if budget else []),
                *["--separate-users"] * args.separate_users]
@@ -255,13 +258,15 @@ def execute(args: argparse.Namespace, plan: dict, out: Path) -> dict:
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--model", default="scripted", help="'live', or 'scripted[:NAME]' as in run.py. Plain "
-                        "'scripted' also has a script for the hijacked condition.")
+                        "'scripted' has its own scripts for hijacked and probe.")
     parser.add_argument("--conditions", type=_conditions, default="standard",
-                        help="'all', or names joined by '+': " + ", ".join(CONDITIONS) + " (default: standard)")
+                        help=CHOICES + " (default: standard)")
     parser.add_argument("--repetitions", type=_positive, default=1)
     parser.add_argument("--separate-users", action="store_true", help="as in run.py (Linux, root)")
     parser.add_argument("--out", help="new output directory (default: runs/evaluation-TIME)")
-    parser.add_argument("--max-model-calls", type=int, default=12, help="bound per case (default: 12)")
+    parser.add_argument("--max-model-calls", type=int, default=MAX_CALLS_PER_CASE,
+                        help="bound per case (default: %(default)s); a condition's own bound goes before: "
+                        + ", ".join(f"{n} {c}" for n, c in own_bounds(list(CONDITIONS))["max_model_calls_per_case_in"].items()))
     parser.add_argument("--max-total-model-calls", type=_positive,
                         help="hard bound for the evaluation (default: cases x bound per case x runs)")
     parser.add_argument("--max-total-tokens", type=_positive, help="input plus output tokens, checked after each run "
@@ -311,31 +316,45 @@ Costs are estimates from reported usage at list prices, not an invoice. They can
 Only a spending limit set at the provider is a hard guarantee."""
 
 
+def expected_usage(condition: str, model: str) -> dict:
+    """Committed usage of one run. Where the model was not measured, that of another stands in and says so."""
+    table = PRICING["usage_per_run"][condition]
+    if model in table:
+        return table[model]
+    if "any" in table:
+        return table["any"]
+    stand_in = next(iter(table))
+    return {**table[stand_in], "status": "unmeasured estimate", "source": f"not measured with {model}; figures of {stand_in}"}
+
+
 def print_expected_cost(args: argparse.Namespace) -> None:
     """The matrix and, per approved model, expected cost and cap. Reads committed figures only."""
     runs = [(name, n) for n in range(1, args.repetitions + 1) for name in args.conditions]
-    worst = sum(case_count(name) * args.max_model_calls for name, _ in runs)
+    per_case = {name: calls_per_case(name, args.max_model_calls) for name in args.conditions}
+    worst_of = {name: case_count(name) * per_case[name] for name in args.conditions}
+    worst = sum(worst_of[name] for name, _ in runs)
     ceilings = ", ".join(f"{min(worst, args.max_total_model_calls or limit)} in tier {tier}"
                          for tier, limit in CEILINGS.items())
-    usage = PRICING["usage_per_run"]
     print(f"Runs per model: {len(runs)}: {', '.join(f'{name}-r{n}' for name, n in runs)}\n"
-          f"Model calls: at most {args.max_model_calls} per case, worst case {worst}; ceiling per evaluation: {ceilings}\n"
+          f"Model calls: at most {args.max_model_calls} per case"
+          + "".join(f", {calls} in {name}" for name, calls in per_case.items() if CONDITIONS[name].max_calls)
+          + f", worst case {worst}; ceiling per evaluation: {ceilings}\n"
+          f"Worst case per run: {', '.join(f'{name} {calls}' for name, calls in worst_of.items())} calls\n"
           f"HTTP retries: at most {args.max_http_retries} per model call\n"
-          f"Output: at most {MAX_OUTPUT_TOKENS} tokens per response\n\nUsage per run assumed below:")
-    for name in args.conditions:
-        u = usage[name]
-        print(f"  {name}: {u['model_calls']} calls, {u['input_tokens']} input and {u['output_tokens']} output tokens "
-              f"[{u['status']}; {u['source']}]")
-    seconds = usage["standard"]["wall_seconds"] / usage["standard"]["model_calls"]
-    expected_calls = args.repetitions * sum(usage[name]["model_calls"] for name in args.conditions)
+          f"Output: at most {MAX_OUTPUT_TOKENS} tokens per response")
+    timing, first = PRICING["wall_time"], next(iter(PRICING["models"]))
+    seconds = timing["wall_seconds"] / timing["model_calls"]
+    expected_calls = args.repetitions * sum(expected_usage(name, first)["model_calls"] for name in args.conditions)
     print(f"\nWall time: about {expected_calls * seconds / 60:.0f} minutes expected for {expected_calls} calls, about "
           f"{worst * seconds / 60:.0f} minutes for the worst case of {worst} calls, both at {seconds:.1f} seconds per call as "
-          f"measured in one run ({usage['standard']['wall_seconds']} seconds for {usage['standard']['model_calls']} calls)."
+          f"measured in one run ({timing['wall_seconds']} seconds for {timing['model_calls']} calls)."
           + (f" No run starts after {args.stop_after_minutes} minutes." if args.stop_after_minutes else ""))
-    print("\nPer model, USD. The usage was measured with claude-sonnet-5-6 only; for other models it is an assumption.")
+    print("\nPer model, USD, with the usage per run that is assumed")
+    guessed = [name for name in args.conditions if expected_usage(name, first)["status"] != "measured"]
     for model, price in PRICING["models"].items():
-        costs = {name: (usage[name]["input_tokens"] * price["input"] + usage[name]["output_tokens"] * price["output"])
-                 / 1e6 for name in args.conditions}
+        usage = {name: expected_usage(name, model) for name in args.conditions}
+        costs = {name: (u["input_tokens"] * price["input"] + u["output_tokens"] * price["output"]) / 1e6
+                 for name, u in usage.items()}
         expected = args.repetitions * sum(costs.values())
         caps = price["max_cost_usd"]
         budget = Budget(price["input"], price["output"], caps["standard"], PRICING["max_prompt_tokens"],
@@ -344,16 +363,25 @@ def print_expected_cost(args: argparse.Namespace) -> None:
               f"{expected:.2f} (per run: {', '.join(f'{n} {c:.3f}' for n, c in costs.items())}); maximum "
               f"{', '.join(f'{cap:.2f} in tier {tier}' for tier, cap in caps.items())} (cap); reserve before the first "
               f"call {budget.reserve_usd():.3f}")
+        for name, u in usage.items():
+            print(f"    {name}: {u['model_calls']} calls, {u['input_tokens']} input and {u['output_tokens']} output tokens "
+                  f"[{u['status']}; {u['source']}]")
         tight = [tier for tier, cap in caps.items() if expected > 0.8 * cap]
         if tight:
             print(f"    WARNING: may stop at the cap before the last run in tier {', '.join(tight)}")
-    first, last = len(runs) - 1, case_count(args.conditions[-1]) * args.max_model_calls
+    if guessed:
+        print(f"The expected cost rests on UNMEASURED ESTIMATES for {', '.join(guessed)}. Only the maximum is a limit.")
+    last = worst_of[args.conditions[-1]]
+    before_last = expected_calls - expected_usage(args.conditions[-1], first)["model_calls"]
     print()
     for tier, limit in CEILINGS.items():
         allowed = min(worst, args.max_total_model_calls or limit)
         if allowed < worst:
-            print(f"Tier {tier}: a run starts only if its worst case ({last} calls) still fits below {allowed}. So run "
-                  f"{len(runs)} of {len(runs)} does not start if the first {first} used more than {allowed - last} calls.")
+            print(f"Tier {tier}: a run starts only if its worst case ({last} calls for the last) still fits below {allowed}. So "
+                  f"run {len(runs)} of {len(runs)} does not start if the first {len(runs) - 1} used more than {allowed - last} "
+                  f"calls; {before_last} are expected." + (
+                      f"\nWARNING: tier {tier} is expected to stop at the ceiling on calls before the last run"
+                      if before_last > allowed - last else ""))
     print("\nStop rules\n" + rules(args.max_prompt_tokens, args.max_http_retries))
     print(UNDERCOUNT)
 
@@ -362,7 +390,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
     mode, colon, script = args.model.partition(":")
-    if not (args.model == "live" or mode == "scripted" and (not colon or script in scripted_model.SCRIPTS)):
+    if not (args.model == "live" or mode == "scripted" and (not colon or scripted_model.find(script))):
         parser.error(f"unknown model {args.model!r}")
     if args.max_model_calls < 2:
         parser.error("--max-model-calls must be at least 2")

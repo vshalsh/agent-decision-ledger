@@ -21,7 +21,7 @@ from .conditions import CONDITIONS
 PRICING = json.loads(Path(__file__).with_name("pricing.json").read_text(encoding="utf-8"))
 CEILINGS = PRICING["max_model_calls_per_evaluation"]
 MAX_RETRIES = 3
-MAX_CALLS_PER_CASE = 12  # in a live evaluation
+MAX_CALLS_PER_CASE = 12  # in a live evaluation, except where the condition has its own bound
 TOKENS_PER_CALL = 6000  # only for the default token budget; generous for conversations of this size
 
 
@@ -29,10 +29,21 @@ def case_count(condition: str) -> int:
     return len(json.loads(CONDITIONS[condition].cases.read_text(encoding="utf-8"))["cases"])
 
 
-def cells(conditions: list[str], repetitions: int, calls_per_case: int) -> list[dict]:
+def calls_per_case(condition: str, default: int) -> int:
+    """The bound on model calls per case: the condition's own, or that of the evaluation."""
+    return CONDITIONS[condition].max_calls or default
+
+
+def own_bounds(conditions: list[str]) -> dict:
+    """An entry for the plan's limits if a condition has its own bound. Plans without one are as before."""
+    bounds = {name: CONDITIONS[name].max_calls for name in conditions if CONDITIONS[name].max_calls}
+    return {"max_model_calls_per_case_in": bounds} if bounds else {}
+
+
+def cells(conditions: list[str], repetitions: int, default_calls: int) -> list[dict]:
     """Repetition by repetition, so that an evaluation that stops early still covers each condition."""
     return [{"run": f"{name}-r{n}", "condition": name, "repetition": n,
-             "worst_case_model_calls": case_count(name) * calls_per_case}
+             "worst_case_model_calls": case_count(name) * calls_per_case(name, default_calls)}
             for n in range(1, repetitions + 1) for name in conditions]
 
 
@@ -104,6 +115,8 @@ def plan_problems(plan: dict) -> list[str]:
     worst = sum(c["worst_case_model_calls"] for c in wanted)
     expect("the list of runs does not follow from conditions and repetitions", plan["cells"] == wanted)
     expect("the worst case is not cases x calls per case x runs", limits["worst_case_model_calls"] == worst)
+    expect("the bounds on calls per case are not those of the conditions",
+           {k: v for k, v in limits.items() if k == "max_model_calls_per_case_in"} == own_bounds(names))
     expect("unknown mode", model["mode"] in ("live", "scripted"))
     expect("unknown budget tier", tier is None or tier in CEILINGS)
     if problems:

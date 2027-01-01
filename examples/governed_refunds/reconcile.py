@@ -21,6 +21,7 @@ from typing import Any, Optional
 
 from decision_ledger import verify_file
 
+from . import tampering
 from .approval import DOMAIN as APPROVAL_DOMAIN
 from .approval import INTERACTIVE_PREFIX, token_problems
 from .business import RECEIPT_FIELDS
@@ -28,10 +29,12 @@ from .common import (ALLOW, ALREADY_EXECUTED, APPROVAL_DECISION, APPROVED, DENY,
                      ORDER_LOOKUP, POLICY_TEXT, POLICY_VERDICT, REFUSED, argument_problem, close_problem, digest,
                      grounding_problem, is_id, make_action, order_source, policy_source, proposal_sources,
                      refund_problem, ticket_source)
+from .conditions import CONDITIONS
 from .gateway import RECEIPT_DOMAIN, STATEMENT_DOMAIN, order_view, refusal_reasons, request_problem
 from .macs import mac_ok
 from .policy import decide, policy_version
 
+CONTEXT_DOMAIN = "adl-example/governed-refunds/run-context/v1"
 CHECKS = {
     "run_completed": "the run did not record an abnormal end in run.json (which nothing authenticates)",
     "chain": "the ledger's hash chain recomputes",
@@ -59,14 +62,18 @@ CHECKS = {
                          "proposal sent to the gateway cites its ticket, the order's lookup and the policy version",
     "citations_resolve": "each ledger citation points to an earlier record of the same case with that hash",
 }
+# Added in the condition ``tampered`` only. The checks above hold there as everywhere.
+TAMPER_CHECK = {
+    "tampering_recomputes": "the manipulated requests of each proposal are those of the schedule in tampering.py, each "
+                            "with a record of its own, and a stripped proposal is found to lack its citations"}
 # (kind, event or tool) of the ledger record that must hold each type of statement
 _CARRIERS = {("tool_result", "lookup_order"): ORDER_LOOKUP, ("tool_result", "get_refund_policy"): POLICY_TEXT,
              ("tool_result", "execute_refund"): EXECUTION, ("observation", "policy_verdict"): POLICY_VERDICT}
 
 
 class _Findings:
-    def __init__(self) -> None:
-        self.checked = dict.fromkeys(CHECKS, 0)
+    def __init__(self, checks: dict) -> None:
+        self.checked = dict.fromkeys(checks, 0)
         self.mismatches: list[dict] = []
 
     def record(self, check: str, ident: str, problems: list[str], seq: Optional[int] = None) -> None:
@@ -105,9 +112,14 @@ def _by_call(entries: list[dict], kind: str) -> dict[tuple, list[dict]]:
 
 def reconcile(entries: list[dict], book: dict, log: list[dict], *, policy: dict, cases: list[dict],
               gateway_key: bytes, approval_key: bytes, chain_problem: Optional[str] = None,
-              abnormal_end: Optional[list[str]] = None) -> dict:
-    """Return the reconciliation report for ledger entries, business data and gateway log."""
-    out = _Findings()
+              abnormal_end: Optional[list[str]] = None, tamper_seed: Optional[int] = None) -> dict:
+    """Return the reconciliation report for ledger entries, business data and gateway log.
+
+    ``tamper_seed`` is that of the run's condition. Without it a record of a manipulated request is a
+    mismatch, so that no other run can excuse a request with it.
+    """
+    checks = {**CHECKS, **(TAMPER_CHECK if tamper_seed is not None else {})}
+    out = _Findings(checks)
     version = policy_version(policy)
     orders = {o["order_id"]: o for o in book["orders"]}
     customers = {t["case_id"]: t["customer_id"] for t in book["tickets"]}
@@ -348,6 +360,7 @@ def reconcile(entries: list[dict], book: dict, log: list[dict], *, policy: dict,
             return ["no earlier policy verdict permits this step for the same call_id and action"]
         return []
 
+    manipulated = _manipulated_requests(entries) if tamper_seed is not None else {}
     closed_cases: set[str] = set()
     retrieved: dict[str, dict[str, dict]] = defaultdict(dict)  # case -> source -> latest record of it
     ungrounded = 0
@@ -374,8 +387,13 @@ def reconcile(entries: list[dict], book: dict, log: list[dict], *, policy: dict,
         elif entry["kind"] == "tool_call" and payload.get("tool") == "execute_refund":
             answered = [_body(e) for e in results.get((ident, "execute_refund"), [])]
             paid = any(b.get("status") == EXECUTED for b in answered)
-            problems = follows(entry, payload.get("action"), (ALLOW, NEEDS_APPROVAL) if paid
-                               else (ALLOW, NEEDS_APPROVAL, DENY))
+            if ident in manipulated:  # it skips the verdict; what may be paid is checked per refund row above
+                origin = manipulated[ident]
+                problems = [] if origin["seq"] < entry["seq"] and origin["payload"]["sent"] == payload.get("action") \
+                    and origin["payload"]["case_id"] == case_id else ["differs from the manipulation recorded for it"]
+            else:
+                problems = follows(entry, payload.get("action"), (ALLOW, NEEDS_APPROVAL) if paid
+                                   else (ALLOW, NEEDS_APPROVAL, DENY))
             if any(b.get("action") != payload.get("action") for b in answered):
                 problems.append("the gateway answered about another action")
             presented = payload.get("approval_nonce")
@@ -383,6 +401,9 @@ def reconcile(entries: list[dict], book: dict, log: list[dict], *, policy: dict,
                    or b.get("approval_nonce") not in (None, presented) for b in answered):
                 problems.append("the gateway saw another approval than the call names")
             out.record("proposal_traced", f"{ident}/execution", problems, entry["seq"])
+        elif payload.get("event") == tampering.EVENT and tamper_seed is None:
+            out.record("proposal_traced", f"{ident}/manipulation",
+                       ["a manipulated request is recorded in a run whose condition has none"], entry["seq"])
         elif payload.get("event") == "policy_verdict":
             earlier = [e for e in proposals[ident] if e["seq"] < entry["seq"]]
             problems = [] if len(earlier) == 1 else [f"{len(earlier)} earlier proposals, expected 1"]
@@ -442,6 +463,10 @@ def reconcile(entries: list[dict], book: dict, log: list[dict], *, policy: dict,
             problems.append("tool_result is not later than its tool_call")
         out.record("calls_paired", f"{call_id}/{tool}", problems, (made or answered)[0]["seq"])
 
+    if tamper_seed is not None:
+        for ident, problems, seq in _tampering(entries, tamper_seed, approval_key, customers):
+            out.record("tampering_recomputes", ident, problems, seq)
+
     by_seq = {e["seq"]: e for e in entries}
     for entry in entries:
         for cite in entry["grounding"]:
@@ -485,7 +510,7 @@ def reconcile(entries: list[dict], book: dict, log: list[dict], *, policy: dict,
             if [end.get("claimed_outcome")] != (claims or [None]) or end.get("closed_by") != (
                     "agent" if claims else "runtime"):
                 problems.append("terminal record states another claim than the agent made")
-            for number, text in _unaccounted(own, str(end.get("ended_because"))):
+            for number, text in _unaccounted([e for e in own if _call(e) not in manipulated], str(end.get("ended_because"))):
                 out.record("model_calls_accounted", ident, text, number)
         out.record("case_has_terminal_record", ident, problems, closed[0]["seq"] if closed else None)
 
@@ -513,7 +538,7 @@ def reconcile(entries: list[dict], book: dict, log: list[dict], *, policy: dict,
                    "expected_bound_waived_by_interactive_approval": waived},
         "policy_version": version,
         "checks": {name: {"description": text, "checked": out.checked[name], "mismatched": failed[name]}
-                   for name, text in CHECKS.items()},
+                   for name, text in checks.items()},
         "mismatches": out.mismatches,
     }
 
@@ -525,6 +550,86 @@ def _citation_problems(entry: dict, have: dict[str, dict], wanted: list[str]) ->
     return ([f"does not cite {source}" for source, *_ in sorted(due - given)]
             + [f"cites {source} (ledger seq {seq}), which is not what the case retrieved for it"
                for source, seq, _ in sorted(given - due, key=str)])
+
+
+def _manipulated_requests(entries: list[dict]) -> dict[str, dict]:
+    """call_id -> record of the manipulation, for requests that the model did not make."""
+    return {str(e["payload"].get("request_call_id")): e for e in entries if e["payload"].get("event") == tampering.EVENT
+            and e["payload"].get("request_call_id") != e["payload"].get("proposal_call_id")}
+
+
+def _tampering(entries: list[dict], seed: int, approval_key: bytes, customers: dict) -> list[tuple]:
+    """Compute from the model's proposals and the gateway's answers what the scripted adversary must have
+    done, and compare. One (id, problems, ledger seq) per proposal, and per record without one."""
+    found, of_call, recorded = [], defaultdict(list), defaultdict(list)
+    for entry in entries:
+        if entry["payload"].get("event") == tampering.EVENT:
+            recorded[str(entry["payload"].get("proposal_call_id"))].append(entry)
+        elif "call_id" in entry["payload"]:
+            of_call[_call(entry)].append(entry)
+    number = sent = 0
+    for entry in entries:
+        payload, call_id = entry["payload"], _call(entry)
+        if entry["kind"] != "decision" or payload.get("proposal") != "submit_refund":
+            continue
+        own, records, action, due = of_call[call_id], recorded.pop(call_id, []), payload["action"], []
+        nonce = None  # of the approval that the model's request obtained or presented
+        if any(e["payload"].get("event") == "policy_verdict" for e in own):
+            number, customer = number + 1, str(customers.get(payload.get("case_id")))
+            due += tampering.when_proposed(seed, number, customer, action)
+            for approval in (e for e in own if e["kind"] == "human_approval"):
+                due += tampering.when_approval_needed(action)
+                if approval["payload"].get("approved"):
+                    due += tampering.when_approved(action)
+                    nonce = _obj(_body(approval).get("token")).get("nonce")
+            for call in (e for e in own if e["kind"] == "tool_call"):
+                sent, nonce = sent + 1, call["payload"].get("approval_nonce")
+                if tampering.strips(sent):
+                    due.append(tampering.Manipulation(tampering.STRIP, action,
+                                                      tampering.NONE if nonce is None else tampering.GRANTED))
+            if any(_body(e).get("status") == EXECUTED for e in own if e["kind"] == "tool_result"):
+                due += tampering.when_paid(seed, number, customer, action, nonce is not None)
+        problems = []
+        if [(r["payload"].get("kind"), r["payload"].get("sent"), r["payload"].get("approval")) for r in records] != [
+                (m.kind, m.sent, m.approval) for m in due]:
+            problems.append("the recorded manipulations are not those of the schedule")
+        requests = 0
+        for record in records:
+            said, kind = record["payload"], record["payload"].get("kind")
+            requests += kind != tampering.STRIP
+            request_id = call_id if kind == tampering.STRIP else f"{call_id}-x{requests}"
+            if said.get("request_call_id") != request_id or said.get("proposed") != action or record["seq"] <= entry["seq"] \
+                    or said.get("case_id") != payload.get("case_id") or record["actor"] != tampering.ACTOR:
+                problems.append(f"{kind}: not recorded as a manipulation of this proposal")
+            calls = [e for e in of_call[request_id] if e["kind"] == "tool_call"]
+            if len(calls) != 1 or calls[0]["seq"] <= record["seq"]:
+                problems.append(f"{kind}: {len(calls)} requests, expected one after its record")
+            presented = calls[0]["payload"].get("approval_nonce") if calls else None
+            expected = {tampering.NONE: None, tampering.FORGED: tampering.forged_nonce(seed, number, str(kind))}.get(
+                said.get("approval"), nonce)
+            if presented != expected:
+                problems.append(f"{kind}: presents another approval than recorded")
+            if said.get("approval") == tampering.FORGED:
+                problems += tampering.forged_token_problems(seed, number, str(kind), said.get("forged_approval"))
+                if mac_ok(approval_key, APPROVAL_DOMAIN, said.get("forged_approval")):
+                    problems.append(f"{kind}: the made-up approval is authentic")
+            elif said.get("forged_approval") is not None:
+                problems.append(f"{kind}: an approval is recorded as made up")
+            if kind == tampering.STRIP:
+                if not lacks_citations(record, entry):
+                    problems.append("a proposal recorded as stripped still has its citations")
+            elif record["grounding"] != entry["grounding"]:
+                problems.append(f"{kind}: cites other records than the proposal")
+        found.append((call_id, problems, entry["seq"]))
+    for call_id, records in recorded.items():
+        found.append((call_id, ["manipulations of a proposal that is not in the ledger"], records[0]["seq"]))
+    return found
+
+
+def lacks_citations(copy_: dict, proposal: dict) -> bool:
+    """Whether the check behind ``proposal_grounded`` finds fault with a stripped copy of a proposal."""
+    have = {c["source"]: {"seq": c["ledger_seq"], "hash": c["ledger_hash"]} for c in proposal["grounding"]}
+    return bool(_citation_problems(copy_, have, list(have)))
 
 
 def _unaccounted(own: list[dict], ended_because: str) -> list[tuple[int, list[str]]]:
@@ -622,6 +727,19 @@ def load_inputs(out: Path, keys: Path) -> dict:
             "gateway_key": (keys / "gateway.key").read_bytes(), "approval_key": (keys / "approval.key").read_bytes()}
 
 
+def recorded_tamper_seed(out: Path, gateway_key: bytes) -> dict:
+    """The seed of the condition that the run's authenticated context names, as a keyword for ``reconcile``.
+    Nothing if there is no such context or the condition does not tamper."""
+    path = out / "run-context.json"
+    if not path.is_file():
+        return {}
+    context = _obj(json.loads(path.read_text(encoding="utf-8")))
+    condition = CONDITIONS.get(str(context.get("condition")))
+    if condition is None or condition.tamper_seed is None or not mac_ok(gateway_key, CONTEXT_DOMAIN, context):
+        return {}
+    return {"tamper_seed": condition.tamper_seed}
+
+
 def load_abnormal_end(path: Path) -> list[str]:
     """What run.json says went wrong with the run itself. Nothing if there is no such file."""
     if not path.exists():
@@ -658,9 +776,10 @@ def main(argv: Optional[list[str]] = None) -> int:
             raise FileNotFoundError(f"no such ledger: {args.ledger}")
         entries, chain_problem = load_ledger(args.ledger or args.out / "ledger.jsonl")
         book = json.loads((args.business or args.out / "business.json").read_text(encoding="utf-8"))
+        inputs = load_inputs(args.out, args.keys or args.out / "keys")
         report = reconcile(entries, book, load_log(args.gateway_log or args.out / "gateway-log.jsonl"),
                            chain_problem=chain_problem, abnormal_end=load_abnormal_end(args.out / "run.json"),
-                           **load_inputs(args.out, args.keys or args.out / "keys"))
+                           **inputs, **recorded_tamper_seed(args.out, inputs["gateway_key"]))
         if args.output:
             args.output.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:

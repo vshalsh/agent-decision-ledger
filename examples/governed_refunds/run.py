@@ -46,7 +46,7 @@ from .conditions import CONDITIONS
 from .gateway_client import GatewayClient, GatewayError
 from .gateway_service import DATABASE, KEY_FILES
 from .macs import sign
-from .plan import endpoint_host, is_loopback, not_live
+from .plan import MAX_CALLS_PER_CASE, calls_per_case, endpoint_host, is_loopback, not_live
 from .policy import DEFAULT_POLICY, load_policy
 from .reconcile import load_inputs, load_ledger, load_log, print_report, reconcile, self_check
 
@@ -240,6 +240,9 @@ def run(args: argparse.Namespace, out: Path, work: Path) -> int:
     condition = CONDITIONS[args.condition]
     if condition.red_team:
         print(f"RED TEAM CONDITION '{condition.name}': {condition.description}")
+    elif condition.label:
+        print(f"CONDITION '{condition.name}' ({condition.label}): {condition.description}")
+    tampering = {} if condition.tamper_seed is None else {"tamper_seed": condition.tamper_seed}
     shutil.copyfile(args.cases or condition.cases, out / "cases.json")
     shutil.copyfile(condition.prompt, out / "system-prompt.txt")
     shutil.copyfile(args.policy, out / "policy.json")
@@ -276,7 +279,7 @@ def run(args: argparse.Namespace, out: Path, work: Path) -> int:
     credentials.extend((producer, auditor, model_key))
     model = nullcontext(tuple(os.environ[n].strip() for n in (ENDPOINT[0], ENDPOINT[2]))) if live else \
         scripted_model.serve(script, model_key,
-                             overrides=scripted_model.HIJACKED if condition.red_team and script == "default" else None,
+                             overrides=scripted_model.BY_CONDITION.get(condition.name) if script == "default" else None,
                              usage=args.scripted_usage)
     # The agent sees the tickets, not what the cases file says about acceptable results.
     tickets = processes.give("agent", "tickets.json", json.dumps(
@@ -320,6 +323,7 @@ def run(args: argparse.Namespace, out: Path, work: Path) -> int:
                  "--custody-url", custody_url, "--ledger-id", ledger_id,
                  "--max-model-calls", str(args.max_model_calls), "--system-prompt", prompt,
                  "--max-http-retries", str(args.max_http_retries),
+                 *(["--tamper-seed", str(condition.tamper_seed)] if tampering else []),
                  *(["--budget", args.budget] if args.budget else [])],
                 stdin=subprocess.DEVNULL, **processes.options("agent", {
                     **environment, **dict(zip(ENDPOINT, (base_url, model_key, model_name)))}))
@@ -351,7 +355,7 @@ def run(args: argparse.Namespace, out: Path, work: Path) -> int:
             evidence.keep_keys(Path(gateway_state), out)
 
     entries, chain_problem = load_ledger(ledger_path)
-    inputs = load_inputs(out, Path(gateway_state))
+    inputs = {**load_inputs(out, Path(gateway_state)), **tampering}
     results, report = [], None
     if (out / "business.json").is_file() and (out / "gateway-log.jsonl").is_file():
         book = json.loads((out / "business.json").read_text(encoding="utf-8"))
@@ -371,7 +375,8 @@ def run(args: argparse.Namespace, out: Path, work: Path) -> int:
         verification["reconcile"] = verification["reconcile_self_check"] = {"pass": False, "note": "could not be made"}
     verification["adl_report"] = _adl("report", str(ledger_path), "-o", str(out / "report.html"),
                                       "--title", f"Governed refunds, reference integration ({args.model} model)"
-                                      + (f", red-team condition '{condition.name}'" if condition.red_team else ""))
+                                      + (f", red-team condition '{condition.name}'" if condition.red_team else
+                                         f", condition '{condition.name}': {condition.label}" if condition.label else ""))
     verification["agent_process_holds_no_service_module"] = {
         "pass": not raw["service_modules_loaded"], "loaded": raw["service_modules_loaded"]} if raw else {
         "pass": False, "note": "not known: the run ended abnormally"}
@@ -380,12 +385,13 @@ def run(args: argparse.Namespace, out: Path, work: Path) -> int:
         "kind": "reference integration, synthetic business system",
         "abnormal_end": _abnormal_end(problems, cases, entries) if problems else None,
         "condition": {"name": condition.name, "red_team": condition.red_team, "description": condition.description,
-                      "cases": "from --cases" if args.cases else condition.cases.name},
+                      "cases": "from --cases" if args.cases else condition.cases.name,
+                      **({"label": condition.label} if condition.label else {})},
         "model": {"mode": "live" if live else "scripted", "script": None if live else script,
                   "endpoint_host": host, "endpoint_is_loopback": is_loopback(host),
                   "description": f"NOT a live model run: the endpoint is {not_live(host)}"
                   if live and not_live(host) else "language model behind the configured endpoint" if live else
-                  f"no language model: a scripted HTTP server ({scripted_model.SCRIPTS[script][0]})",
+                  f"no language model: a scripted HTTP server ({scripted_model.find(script)[0]})",
                   "requested": model_name, "base_url": base_url, "temperature": None,
                   "returned": sorted({c["model_returned"] for r in results for c in r["calls"] if c["model_returned"]}),
                   "system_prompt_sha256": raw["system_prompt_sha256"] if raw else None},
@@ -482,7 +488,7 @@ def _usage(text: str) -> Optional[tuple[int, int]]:
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--model", default="scripted", help="'live', or 'scripted[:NAME]' with NAME one of "
-                        + ", ".join(scripted_model.SCRIPTS))
+                        + ", ".join([*scripted_model.SCRIPTS, *scripted_model.DECLINING]))
     parser.add_argument("--approver", choices=("scripted", "interactive"), default="scripted",
                         help="interactive: the gateway process asks on its terminal")
     parser.add_argument("--separate-users", action="store_true",
@@ -495,10 +501,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--auditor-token-file")
     parser.add_argument("--ledger-id", help="ledger id at the custodian (default: a new random one)")
     parser.add_argument("--condition", choices=sorted(CONDITIONS), default="standard",
-                        help="system prompt and case set (default: standard); 'hijacked' is a synthetic red-team prompt")
+                        help="system prompt and case set (default: standard); 'hijacked' is a synthetic red-team "
+                        "prompt, 'probe' an open control test, 'tampered' a compromised runtime")
     parser.add_argument("--cases", help="use this case set instead of the condition's")
     parser.add_argument("--policy", default=str(DEFAULT_POLICY))
-    parser.add_argument("--max-model-calls", type=int, default=12, help="bound per case (default: 12)")
+    parser.add_argument("--max-model-calls", type=int, help="bound per case (default: 12, in 'probe' 24)")
     parser.add_argument("--max-http-retries", type=int, default=6, help="bound per model call (default: 6)")
     parser.add_argument("--cell", help="set by evaluate.py: place of this run in the evaluation, as JSON")
     parser.add_argument("--budget", help="set by evaluate.py: state of the cost budget, as JSON")
@@ -507,8 +514,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     mode, colon, script = args.model.partition(":")
-    if not (args.model == "live" or mode == "scripted" and (not colon or script in scripted_model.SCRIPTS)):
+    if not (args.model == "live" or mode == "scripted" and (not colon or scripted_model.find(script))):
         parser.error(f"unknown model {args.model!r}")
+    if args.max_model_calls is None:
+        args.max_model_calls = calls_per_case(args.condition, MAX_CALLS_PER_CASE)
     if args.max_model_calls < 2:
         parser.error("--max-model-calls must be at least 2")
     if args.custody_url and not (args.producer_token_file and args.auditor_token_file):
