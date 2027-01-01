@@ -433,3 +433,171 @@ def test_the_wrapper_does_not_exit_1_for_an_unusable_output_path(tmp_path):
                            str(tmp_path / "file" / "out")], capture_output=True, text=True,
                           env={**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}"})
     assert done.returncode != 1
+
+
+# -- sign-off: N1 to N7 and the scripted evaluation --------------------------------------
+
+def _other_type(value):
+    return 0 if isinstance(value, str) else "0"
+
+
+@pytest.mark.parametrize("relative", [r for r, spec in reproduce.SPECS.items() if spec])
+def test_every_excluded_value_must_keep_its_json_type(relative):
+    document, spec = read(relative), reproduce.SPECS[relative]
+    rows = reproduce.compare(document, document, spec)["machine_dependent"]
+    assert rows
+    for row in rows:
+        after = changed(document, row["path"], _other_type(row["committed"]))
+        found = reproduce.compare(document, after, spec)["mismatches"]
+        assert [r["path"] for r in found] == [row["path"]]
+
+
+def test_only_the_commit_and_the_tree_state_may_be_null():
+    assert reproduce.NULL_WITHOUT_GIT == ("environment.commit", "environment.working_tree_clean")
+
+
+def _wrapper(tmp_path, checkout, stated, git_script=None):
+    """A copy of the wrapper with a stand-in for docker that records its arguments and fails the build."""
+    tree, tools, log = tmp_path / "tree", tmp_path / "bin", tmp_path / "log"
+    (tree / "scripts").mkdir(parents=True)
+    shutil.copy(ROOT / "scripts" / "reproduce-in-container.sh", tree / "scripts")
+    tools.mkdir()
+    (tools / "docker").write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" >> "{log}"\nexit 1\n')
+    (tools / "docker").chmod(0o755)
+    if git_script:
+        (tools / "git").write_text(git_script.replace("TREE", str(tree.resolve())))
+        (tools / "git").chmod(0o755)
+    if checkout:
+        _git(tree, "init", "-q")
+        _git(tree, "add", "scripts")
+        _git(tree, "commit", "-q", "-m", "x")
+    done = subprocess.run(["bash", str(tree / "scripts" / "reproduce-in-container.sh"), "core"],
+                          capture_output=True, text=True, env={
+                              **os.environ, "ADL_SOURCE_COMMIT": stated,
+                              "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}"})
+    return done, log.read_text().splitlines() if log.exists() else []
+
+
+@needs_git
+def test_the_wrapper_ignores_a_stated_commit_in_a_checkout(tmp_path):
+    done, arguments = _wrapper(tmp_path, True, "b" * 40)
+    head = subprocess.run(["git", "-c", f"safe.directory={tmp_path / 'tree'}", "-C", str(tmp_path / "tree"),
+                           "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+    assert f"SOURCE_COMMIT={head}" in arguments and "ADL_SOURCE_COMMIT is ignored" in done.stderr
+
+
+@pytest.mark.parametrize("stated", ["b" * 39, "B" * 40, "b" * 41, "b" * 40 + "\n", "b" * 40 + " with local changes"])
+def test_the_wrapper_refuses_what_is_not_a_full_hash(tmp_path, stated):
+    done, arguments = _wrapper(tmp_path, False, stated)
+    assert done.returncode == 2 and arguments == []
+
+
+def test_the_wrapper_exits_12_when_git_cannot_read_the_state(tmp_path):
+    git = '#!/bin/sh\ncase "$*" in *show-toplevel*) echo TREE;; *status*) exit 128;; *) echo ' + "a" * 40 + ";; esac\n"
+    done, arguments = _wrapper(tmp_path, False, "", git)
+    assert done.returncode == 12 and "RESULT Git cannot read the state" in done.stderr and arguments == []
+
+
+@pytest.mark.xfail(strict=True, reason="DEFECT: a .git that Git refuses to read is treated as an unpacked archive, "
+                                       "so a stated commit is passed on for a checkout")
+def test_the_wrapper_does_not_treat_an_unreadable_checkout_as_an_archive(tmp_path):
+    # What Git does with a checkout of another user (without safe.directory or SUDO_UID).
+    (tmp_path / "tree" / ".git").mkdir(parents=True)
+    done, arguments = _wrapper(tmp_path, False, "b" * 40, "#!/bin/sh\nexit 128\n")
+    assert done.returncode == 12 and arguments == []
+
+
+def test_nothing_between_the_reproduction_and_the_tag_changes_a_tracked_file():
+    section = (ROOT / "docs" / "RELEASE.md").read_text(encoding="utf-8").split("## 3.")[1].split("## 4.")[0]
+    blocks = re.findall(r"```sh\n(.*?)```", section, re.S)
+    lines = [line.split("  #")[0].strip() for line in blocks[0].splitlines()]
+    first = next(i for i, line in enumerate(lines) if "reproduce" in line)
+    allowed = (r'scripts/reproduce-in-container\.sh \w+ "runs/', r'sudo .* scripts/reproduce\.py .*--out "runs/',
+               r"git status --porcelain$", r'test "\$\(git rev-parse HEAD\)"')
+    assert [x for x in lines[first:] if x and not any(re.match(p, x) for p in allowed)] == []
+    assert blocks[1].lstrip().startswith("git tag ") and '"$commit"' in blocks[1].splitlines()[0]
+    assert "/runs/" in (ROOT / ".gitignore").read_text(encoding="utf-8").split()
+
+
+@pytest.mark.parametrize("readme", ["bench/README.md", "bench/custody/README.md", "bench/governed/README.md"])
+def test_bench_readme_commands_keep_the_checkout_clean_and_name_an_existing_interpreter(readme):
+    blocks = re.findall(r"```sh\n(.*?)```", (ROOT / readme).read_text(encoding="utf-8"), re.S)
+    commands = [line.split("  #")[0].strip() for block in blocks for line in block.splitlines()]
+    scripts = [c for c in commands if ".py" in c]
+    assert scripts
+    for command in scripts:
+        # Ubuntu has python3 and no python; .venv is the environment of REPRODUCING.md.
+        assert re.match(r"(sudo )?(python3|\.venv/bin/python)( -B)? bench/", command), command
+        assert re.search(r"(>|-o) runs/\S+$", command), command
+
+
+def test_the_documentation_limits_what_commit_not_checked_supports():
+    text = " ".join((ROOT / "REPRODUCING.md").read_text(encoding="utf-8").split())
+    assert "Exit code 0 with `commit not checked` is weaker" in text
+    assert "A citation should rest on a run from a Git checkout of the tagged commit with a clean tree" in text
+    assert "This is a scripted model, a lookup table. It is not evidence about any language model" in text
+
+
+@pytest.mark.parametrize("path, value", [
+    ("overall.gateway_refusals_by_reason.*", 1),
+    ("conditions.hijacked.gateway_refusals_by_reason.*", 1),
+    ("overall.cases_finished", 107),
+    ("overall.records_checked", 5201),
+    ("runs.4.records_checked", 1),
+])
+def test_a_changed_figure_of_the_evaluation_is_named_and_exits_1(tmp_path, monkeypatch, capsys, path, value):
+    regenerated = read(reproduce.EVALUATION)
+    if path.endswith("*"):
+        parent, key = locate(regenerated, path)
+        reason = sorted(parent)[0]
+        path, value = path.replace("*", reason), parent[reason] + value
+    committed = changed(regenerated, path, value)
+    target = tmp_path / reproduce.EVALUATION
+    target.parent.mkdir(parents=True)
+    target.write_text(json.dumps(committed))
+    monkeypatch.setattr(reproduce, "ROOT", tmp_path)
+    monkeypatch.setattr(reproduce, "need_root", lambda: None)
+    monkeypatch.setattr(reproduce, "need_live", lambda: None)
+
+    class Written(reproduce.Context):
+        def run(self, step, name, *args, **options):
+            Path(args[args.index("-o") + 1]).write_text(json.dumps(regenerated))
+            return 0, ""
+
+    code, _ = _run_main(tmp_path, monkeypatch, capsys,
+                        lambda ctx, step: reproduce.evaluation(Written(ctx.out, ctx.kill9_trials), step))
+    text = (tmp_path / "out" / "summary.txt").read_text()
+    assert code == 1 and f"{reproduce.EVALUATION} {path}: committed" in text
+
+
+def test_only_the_environment_of_the_evaluation_is_not_compared():
+    assert reproduce.SPECS[reproduce.EVALUATION] == (reproduce.ENVIRONMENT,)
+    assert reproduce.ENVIRONMENT[0] == "environment.**"
+
+
+def test_only_two_named_tests_may_skip_without_a_checkout():
+    assert [name.split("::")[1] for name in reproduce.NEED_CHECKOUT] == [
+        "test_require_commit_against_a_real_head",
+        "test_an_edited_pricing_file_runs_but_does_not_verify_elsewhere"]
+
+
+def test_the_trust_for_the_simulated_user_stays_in_the_throwaway_home(tmp_path, monkeypatch):
+    """--write-expected runs the tests as another user; only that HOME may get a safe.directory."""
+    home = Path(os.environ.get("HOME", "/nonexistent")) / ".gitconfig"
+    before = home.read_bytes() if home.is_file() else None
+    seen = {}
+
+    class Ran(reproduce.Context):
+        def run(self, step, name, *args, timeout, ok=(0,), **env):
+            config = Path(env["HOME"], ".gitconfig")
+            seen.update(home=env["HOME"], temporary=env["PYTEST_DEBUG_TEMPROOT"], text=config.read_text())
+            return 0, "tests/a.py::t PASSED\n== 1 passed in 1s ==\n"
+
+    monkeypatch.setattr(reproduce.os, "chown", lambda *args: None, raising=False)
+    context = Ran(tmp_path, 50)
+    context.user = 65534
+    reproduce.pytest(context, {}, "log")
+    assert seen["home"] == seen["temporary"] and not Path(seen["home"]).exists()
+    trusted = [json.loads(line.split("=", 1)[1]) for line in seen["text"].splitlines()[1:]]
+    assert str(reproduce.ROOT) in trusted and "*" not in trusted and len(trusted) <= 2
+    assert (home.read_bytes() if home.is_file() else None) == before
