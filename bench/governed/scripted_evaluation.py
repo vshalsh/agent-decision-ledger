@@ -49,7 +49,12 @@ RUN_FIGURES = ("run", "condition", "repetition", "runner_exit_code", "reconciled
 
 
 def call(arguments: list[str]) -> subprocess.CompletedProcess:
-    return subprocess.run([sys.executable, "-B", *arguments], cwd=ROOT, capture_output=True, text=True, timeout=1800)
+    # Without what provenance.py reads from GitHub Actions: this is no workflow run that evaluates a model, and
+    # a workflow can rerun this at another commit than its own.
+    env = {name: value for name, value in os.environ.items()
+           if not name.startswith(("GITHUB_", "RUNNER_")) and name not in ("ImageOS", "ImageVersion")}
+    return subprocess.run([sys.executable, "-B", *arguments], cwd=ROOT, env=env, capture_output=True, text=True,
+                          timeout=1800)
 
 
 def main() -> int:

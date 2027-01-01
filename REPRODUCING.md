@@ -89,9 +89,9 @@ After those three nothing is known about the evidence.
   refused to start have different ones.
 - The outcome of every test, with [`bench/expected/`](bench/expected/). A test that is missing, new, skipped or failing
   where the list says otherwise is a mismatch and is named. So is a test file that no list names, or that defines tests
-  under a name pytest does not collect. Five named tests may skip in an incomplete copy, and the summary then names them:
-  two without a Git checkout, and three where commit `b1441f1` is missing, which they compare with. In the
-  container and in an unpacked archive that is all five; in a shallow clone it is the three.
+  under a name pytest does not collect. Six named tests may skip in an incomplete copy, and the summary then names them:
+  two without a Git checkout, and four where commit `b1441f1` is missing, whose code they run or compare with. In the
+  container and in an unpacked archive that is all six; in a shallow clone it is the four.
 
 **It does not mean** that the timings were similar, that the tests or scripts check the right thing, that a
 claim holds beyond its "Does not show" column, or that a live language model run was repeated.

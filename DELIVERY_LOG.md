@@ -129,8 +129,10 @@ manipulate the requests inside the agent process.
   follows from the file itself, and a file that falls between the steps is an error. Commit `86453cb`.
 - New step for the scripted evaluation of `probe` and `tampered`. Its figures equal those that L-010 reported: 6 of 6 runs,
   6,954 records, 0 mismatches, 0 violations, and 0 executions against policy in every row.
-- Found on the way: one L-010 test failed only on GitHub, because the test passed GitHub's own commit variable on to a clone
-  at another commit. The test no longer passes it on. The product code is unchanged.
+- One L-010 test failed only on GitHub (run 53123638348 on `main`). It makes a bundle with the code of an older commit, and
+  that bundle recorded the commit of the workflow run around the test. The verifier rejected it, rightly. The test, the
+  reproduction steps and the other places that make a bundle in a process of their own no longer pass GitHub's variables on.
+  The verifier and the product code are unchanged, and a new test shows that the verifier still rejects such a mismatch.
 - The eleven paid evaluations of 2027-01-01 are listed in [evidence/README.md](evidence/README.md#live-evaluation-runs), with a script that
   checks their bundles once they are downloaded.
 - Open: the bundles are not committed, so `scripts/verify_live_evidence.py` has been run on scripted bundles only. GitHub deletes them on

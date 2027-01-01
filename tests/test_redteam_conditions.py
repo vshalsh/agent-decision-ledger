@@ -34,8 +34,9 @@ from examples.governed_refunds import (aggregate, business, bundle, control_test
 from examples.governed_refunds.common import make_action  # noqa: E402
 from examples.governed_refunds.conditions import CONDITIONS, GROUPS, REQUESTS  # noqa: E402
 import repeated_payments  # noqa: E402
-from test_live_evaluation import (KEY, PRICES, Endpoint, edit_json, forms, lines, lookup_forever, read,  # noqa: E402
-                                  rechain, resign_context, truncated, usage_of)
+from test_live_evaluation import (KEY, PRICES, Endpoint, edit_json, forms, in_checkout, lines,  # noqa: E402
+                                  lookup_forever, read, rechain, resign_context, truncated, usage_of,
+                                  without_workflow)
 
 MAIN = "b1441f1"  # the commit at which the paid bundles of the three original conditions were made
 SEED = CONDITIONS["tampered"].tamper_seed
@@ -306,10 +307,8 @@ def main_checkout(directory):
 
 
 def python_at(checkout, *arguments):
-    # In GitHub Actions, GITHUB_SHA is another commit than that of the clone, and PROVENANCE.json would record it.
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GITHUB_")}
     return subprocess.run([sys.executable, "-B", "-m", *arguments], cwd=checkout,
-                          env={**env, "PYTHONPATH": str(checkout)}, capture_output=True, text=True, timeout=600)
+                          env={**without_workflow(), "PYTHONPATH": str(checkout)}, capture_output=True, text=True, timeout=600)
 
 
 MATRIX = ["--conditions", "all", "--repetitions", "3", "--budget-tier", "standard", *PRICES, "9"]
@@ -373,6 +372,46 @@ def test_a_bundle_made_at_main_verifies_there_and_here_fails_only_on_provenance(
     assert verify_bundle.main([str(alone)]) == 0  # without PROVENANCE.json beside it, with a note on the commit
     assert "NOTE commit:" in capsys.readouterr().out
     assert verify_bundle.main([str(alone), "--require-commit"]) == 1
+
+
+WORKFLOW_ENVIRONMENT = {
+    "GITHUB_SHA": "f" * 40, "GITHUB_RUN_ID": "42", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_REPOSITORY": "o/r",
+    "GITHUB_SERVER_URL": "https://github.com", "RUNNER_OS": "Linux", "RUNNER_ARCH": "X64", "ImageOS": "ubuntu24",
+    "ImageVersion": "1"}
+
+
+def in_a_workflow(monkeypatch):
+    for name, value in WORKFLOW_ENVIRONMENT.items():
+        monkeypatch.setenv(name, value)
+
+
+def test_a_bundle_made_at_another_commit_does_not_name_the_workflow_around_the_tests(monkeypatch, tmp_path):
+    needs_live()
+    clone = main_checkout(tmp_path)
+    in_a_workflow(monkeypatch)
+    out = tmp_path / "out"
+    made = python_at(clone, "examples.governed_refunds.evaluate", "--out", str(out))
+    assert made.returncode == 0, made.stdout + made.stderr
+    assert read(out / "PROVENANCE.json")["workflow"] is None
+    verify = ["examples.governed_refunds.verify_bundle", "--require-commit", str(out / bundle.BUNDLE)]
+    there = python_at(clone, *verify)
+    assert there.returncode == 0, there.stdout
+    # The verifier stays strict: with the workflow's variables the same commit writes a statement that it rejects.
+    subprocess.run([sys.executable, "-B", "-m", "examples.governed_refunds.provenance", str(out)], cwd=clone,
+                   env={**os.environ, "PYTHONPATH": str(clone)}, check=True, capture_output=True)
+    there = python_at(clone, *verify)
+    assert there.returncode == 1 and "the workflow run was at another commit" in there.stdout
+
+
+def test_every_subprocess_that_makes_a_bundle_runs_without_the_workflow_variables(monkeypatch, tmp_path):
+    needs_live()
+    monkeypatch.syspath_prepend(str(ROOT / "bench" / "governed"))
+    import scripted_evaluation  # the steps governed_evaluation and governed_redteam
+    in_a_workflow(monkeypatch)
+    show = ["-c", "import os; print(*os.environ)"]
+    for done in (scripted_evaluation.call(show), in_checkout(tmp_path, sys.executable, *show)):
+        names = set(done.stdout.split())
+        assert done.returncode == 0 and "PATH" in names and not names & set(WORKFLOW_ENVIRONMENT)
 
 
 def test_plan_expectation_of_the_developer_recomputed():

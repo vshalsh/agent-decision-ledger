@@ -390,7 +390,16 @@ def test_only_these_tests_need_an_earlier_commit():
     assert {name.split("::")[1]: commit for name, commit in reproduce.NEED_COMMIT.items()} == {
         "test_original_conditions_plan_and_figures_are_those_of_main": "b1441f1",
         "test_original_conditions_inputs_are_those_of_main": "b1441f1",
-        "test_a_bundle_made_at_main_verifies_there_and_here_fails_only_on_provenance": "b1441f1"}
+        "test_a_bundle_made_at_main_verifies_there_and_here_fails_only_on_provenance": "b1441f1",
+        "test_a_bundle_made_at_another_commit_does_not_name_the_workflow_around_the_tests": "b1441f1"}
+
+
+def test_the_steps_run_without_the_variables_of_a_workflow(tmp_path, monkeypatch):
+    for name in ("GITHUB_SHA", "GITHUB_RUN_ID", "RUNNER_OS", "ImageOS", "ImageVersion"):
+        monkeypatch.setenv(name, "x")
+    _, out = reproduce.Context(tmp_path, 50).run({}, "names.txt", "-c", "import os; print(*os.environ)", timeout=60)
+    assert "PATH" in out.split()
+    assert [n for n in out.split() if n.startswith(("GITHUB_", "RUNNER_", "Image"))] == []
 
 
 def test_a_test_that_needs_an_earlier_commit_may_skip_only_where_that_commit_is_missing(tmp_path, monkeypatch, repository):

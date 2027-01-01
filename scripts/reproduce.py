@@ -229,6 +229,9 @@ class Context:
         # These could deselect tests or drop every assert statement.
         for name in ("PYTEST_ADDOPTS", "PYTHONOPTIMIZE"):
             self.env.pop(name, None)
+        # provenance.py would record the workflow run around this, which can be at another commit.
+        for name in [n for n in self.env if n.startswith(("GITHUB_", "RUNNER_")) or n in ("ImageOS", "ImageVersion")]:
+            del self.env[name]
         self.matrix: Optional[tuple[int, dict]] = None
 
     def run(self, step: dict, name: str, *args: str, timeout: int, ok: tuple[int, ...] = (0,),
@@ -512,6 +515,8 @@ NEED_COMMIT = {
     "tests/test_redteam_conditions.py::test_original_conditions_plan_and_figures_are_those_of_main": "b1441f1",
     "tests/test_redteam_conditions.py::test_original_conditions_inputs_are_those_of_main": "b1441f1",
     "tests/test_redteam_conditions.py::test_a_bundle_made_at_main_verifies_there_and_here_fails_only_on_provenance":
+        "b1441f1",
+    "tests/test_redteam_conditions.py::test_a_bundle_made_at_another_commit_does_not_name_the_workflow_around_the_tests":
         "b1441f1"}
 
 
