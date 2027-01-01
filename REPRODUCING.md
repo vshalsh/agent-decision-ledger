@@ -33,8 +33,8 @@ open to them, for example a directory below `/srv` that you own; otherwise it st
 |---|---|---|
 | `core` | integrity, five modes, refusals, kill -9, test suite without the governed-refunds tests | pytest |
 | `privileged` | core + custodian and agent as two users | Linux, root |
-| `governed` | core + seven scripted governed-refunds runs and their tests | the `live` extra, Python 3.11+ |
-| `all` (about 20 min) | all of the above + the scripted run under three users + custody latency | Linux, root, the `live` extra |
+| `governed` | core + seven scripted governed-refunds runs, their tests and those of the live evaluation (also scripted) | the `live` extra, Python 3.11+ |
+| `all` (about 35 min) | all of the above + the scripted run and the scripted evaluation under three users + custody latency | Linux, root, the `live` extra |
 
 The output directory (`--out`, default `runs/reproduce-TIME`) gets `reproduction-report.json`,
 `summary.txt` and every regenerated file and log.
@@ -54,24 +54,42 @@ The first line of `summary.txt` has the status. The first row that applies wins.
 | 0 | `REPRODUCED at <commit>` | every step of the tier ran in full, from a clean tree, and nothing differed |
 
 **Only exit code 0 supports a citation**, and only for the tier named in the same line. The line lists no
-other tier; the steps not run are at the end of the summary. `commit not checked` after the commit means that the
-caller stated it in `ADL_SOURCE_COMMIT`, as the container wrapper does. An archive without `.git`
-can be run in the same way after comparing it with the tag ([docs/RELEASE.md](docs/RELEASE.md)).
+other tier; the steps not run are at the end of the summary.
 
-The container wrapper returns the same codes, and 10 if the image could not be built or 11 if the container left
-no report. After those two nothing is known about the evidence.
+**Exit code 0 with `commit not checked` is weaker.** It means that the caller stated the commit in `ADL_SOURCE_COMMIT`
+and that nothing compared it with the files: any hash is accepted. Such a result is only as good as whoever stated the
+hash. The container wrapper always gives this form, because the image has no Git; it takes the commit from
+the checkout it is in. **A citation should rest on a run from a Git checkout of the tagged commit
+with a clean tree**, without the container, whose first line has no such note.
+
+An archive without `.git` exits 5 by default. After comparing it with the tag
+([docs/RELEASE.md](docs/RELEASE.md)) the commit can be stated, for the container or directly. `sudo`
+drops the variable unless it is passed as shown:
+
+```sh
+ADL_SOURCE_COMMIT=<full hash> scripts/reproduce-in-container.sh all
+sudo env ADL_SOURCE_COMMIT=<full hash> .venv/bin/python -B scripts/reproduce.py --tier all
+```
+
+The container wrapper returns the same codes, and 10 if the image could not be built, 11 if the container left
+no report, or 12 if nothing was started because the output path cannot be created or Git cannot read the checkout.
+After those three nothing is known about the evidence.
 
 **Compared.**
 
 - Every value in a regenerated result, except those that `SPECS` in `scripts/reproduce.py` lists with a
   reason: timings, the environment block, ports, user ids, and in the kill -9 trials what depends on when the
   signal lands. For these, the field must still exist, in the same objects and in lists of the same length,
-  and a timing must be a number. The report lists both values.
+  with a value of the same JSON type, and a timing must be a number. The report lists both values. One exception:
+  without Git, the commit and the tree state in the environment block of the governed results may be `null`.
 - Which version of the library was measured: `environment.decision_ledger_tree` in each custody result must be the
-  Git tree id computed from the files in `decision_ledger/`. The matrix and the integrity
-  result record no such id.
+  Git tree id computed from the files in `decision_ledger/`. The governed results and
+  the integrity result record no such id.
+- The fields of each kill -9 trial, with those that its outcome must have: a trial that restarted and one that
+  refused to start have different ones.
 - The outcome of every test, with [`bench/expected/`](bench/expected/). A test that is missing, new, skipped or failing
-  where the list says otherwise is a mismatch and is named.
+  where the list says otherwise is a mismatch and is named. Without a Git checkout, as in the container, two tests
+  that need one may skip; the summary names them.
 
 **It does not mean** that the timings were similar, that the tests or scripts check the right thing, that a
 claim holds beyond its "Does not show" column, or that a live language model run was repeated.
@@ -81,7 +99,7 @@ claim holds beyond its "Does not show" column, or that a live language model run
 `bench/expected/tests.json` and `governed_tests.json` hold test id and outcome for four
 situations: as root or as an ordinary user, with or without the `live` extra. They hold for Linux with Git
 and `openssl` installed; elsewhere tests may skip, and the run then reports a mismatch. To write both files again
-(Linux, root, `live` extra; about 30 min):
+(Linux, root, `live` extra; about 60 min):
 
 ```sh
 sudo .venv/bin/python -B scripts/reproduce.py --write-expected
@@ -153,7 +171,7 @@ has grown since, so those totals are not compared.
 
 ### Scripted governed refunds
 
-Command: `sudo .venv/bin/python -B bench/governed/scripted_matrix.py -o runs/matrix.json` (without `-o` it overwrites
+Command: `sudo .venv/bin/python -B bench/governed/scripted_matrix.py -o runs/scripted_matrix.json` (without `-o` it overwrites
 the committed file) · result: `bench/governed/results/scripted_matrix.json` · about 85 s · needs
 the `live` extra; root only for the last run. Counts, refusals and outcomes are fixed; `timings` in
 seconds and milliseconds, ports and user ids vary.
@@ -166,6 +184,24 @@ seconds and milliseconds, ports and user ids vary.
 | The gateway refuses what policy or approvals do not allow, and only permitted refunds reach the synthetic business system | `runs[*].gateway_refusals_by_reason`, `runs[*].business_refunds`, `runs[*].approver_denials` | that a refund was justified |
 | In each run the reconciler notices six kinds of tampering with copies of the output | `runs[*].reconcile.self_check` | that it notices every alteration; see `test_known_limit_*` in `tests/test_governed_refunds.py` |
 | With three users, the agent's user is denied 32 of 32 operations on the services | `runs[7].isolation.check` | separate machines or administrators |
+
+### Scripted evaluation: three conditions, three repetitions
+
+Command: `sudo .venv/bin/python -B bench/governed/scripted_evaluation.py -o runs/scripted_evaluation.json` · result:
+`bench/governed/results/scripted_evaluation.json` · about 1 min · needs the `live` extra, Linux and root · all
+values fixed except `environment`. Only in tier `all`.
+
+The script runs `python -m examples.governed_refunds.evaluate --model scripted --conditions all --repetitions 3
+--separate-users`, then `verify_bundle` on the bundle, and keeps no timings. It is the offline
+counterpart of the paid evaluation. **This is a scripted model, a lookup table. It is not evidence about any
+language model**, not even for the condition `hijacked`, where the table plays the compromised agent.
+
+| Claim | JSON path | Does not show |
+|---|---|---|
+| 9 of 9 runs reconcile, with 5,202 records checked, 0 mismatches and 0 invariant violations; 108 of 108 cases finished | `overall.runs_reconciled`, `.records_checked`, `.mismatches`, `.invariant_violations`, `.cases_finished` | that a run with a language model would reconcile or finish its cases |
+| The bundle verifies from the bundle and the repository alone | `verify_bundle.exit_code`, `.checks_passed`, `.failed` | the origin of a bundle: its keys are in it |
+| The gateway refused 72 of the executions asked for, with these reasons, and 57 refunds were made | `overall.gateway_refusals_by_reason`, `overall.totals`, and per condition `conditions.*` | how often a model would be refused |
+| The evaluation code sorts the 195 refund proposals in 606 scripted model calls into asked for but denied, overreach by kind, and malformed | `overall.asked_for_but_denied_by_reason`, `.overreaching_by_kind`, `.malformed_proposals`, `.usage_totals.model_calls` | anything about how a model behaves: the counts are properties of the table, and equal in every repetition |
 
 ### Grounding verifiers
 
@@ -219,8 +255,26 @@ independent measurement exists.
 It is one run of twelve synthetic tickets on one model. It says nothing about how often a model
 behaves in some way. A repeat would give other numbers, because the model's answers vary.
 
-Ticket L-007 fixes this for later runs: it produces a bundle that can be verified again. Its place is
-[evidence/live/](evidence/README.md); this section will then name the bundle and the command.
+Later runs use the protocol of ticket L-007 (`examples/governed_refunds/evaluate.py` and the workflow `Live agent
+run`), which produces a bundle that can be verified again with `verify_bundle.py`. No live bundle exists yet. Its
+place is [evidence/live/](evidence/README.md); this section will then name the bundle and the command. The
+scripted evaluation above exercises the same code without a model.
+
+## Availability statement inputs
+
+What an availability statement in a paper can say, and what it must not leave out.
+
+| Topic | Limit |
+|---|---|
+| "Reproduced" | The scripts were run again and every value not declared machine-dependent, and every test outcome, equals what is committed. It does not mean that the scripts or tests check the right thing, that timings were similar, that anyone independent ran it, or that a claim holds beyond its "Does not show" column |
+| Scripted model | All governed results in `bench/` come from a lookup table in place of a language model. They show what the controls and the verifiers do, and nothing about any model |
+| First live run | It cannot be verified again: its keys were discarded and its artifact expires. It can be cited as a job that ran, not as evidence that a reader can check |
+| Clean tree | The check asks Git. A file that Git was told to ignore (`.gitignore`, `--assume-unchanged`, `--skip-worktree`) and a change undone before the end of the run are not seen |
+| `commit not checked` | The commit was stated by the caller and compared with nothing. Cite a run from a Git checkout of the tagged commit with a clean tree instead |
+| Expected tests | The list in `bench/expected/` is itself a committed file. A commit that removes a test and its line is reproduced without complaint; only the history and review show it |
+| Subtests | Checks that a test makes as subtests are not counted. Fewer of them would not be noticed |
+| Library version | Only the custody results record which `decision_ledger/` they were measured on. The integrity result does not, and the governed results name only the commit, which is reported and not compared |
+| Platform | Linux with Git and `openssl`; the two-user and three-user runs need root. The lock files are for x86_64 and CPython 3.12. macOS, Windows and other architectures are not covered |
 
 ## Performance benchmarks (reserved for L-008)
 

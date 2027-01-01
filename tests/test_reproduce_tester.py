@@ -407,7 +407,6 @@ def test_known_limit_the_number_of_subtests_is_not_compared():
 
 # -- retest of 598e58a: open defects -----------------------------------------------------
 
-@defect("an excluded value can be replaced by an empty object or list")
 @pytest.mark.parametrize("empty", [{}, []])
 def test_an_excluded_value_turned_into_a_container_is_noticed(empty):
     relative = f"{C}/latency.json"
@@ -416,7 +415,6 @@ def test_an_excluded_value_turned_into_a_container_is_noticed(empty):
     assert reproduce.compare(document, after, reproduce.SPECS[relative])["mismatches"]
 
 
-@defect("a refused start may claim that recovered heads did not match")
 def test_a_refused_start_with_recovered_heads_is_noticed(tmp_path):
     document = read(f"{C}/kill9.json")
     document["results"][0].update(restart="refused_incomplete_final_line", exit_code=1,
@@ -425,7 +423,6 @@ def test_a_refused_start_with_recovered_heads_is_noticed(tmp_path):
     assert step_of(tmp_path, reproduce.kill9, json.dumps(document))["status"] != "matched"
 
 
-@defect("an output path that cannot be created ends in exit 1, which means NOT REPRODUCED")
 @pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
 def test_the_wrapper_does_not_exit_1_for_an_unusable_output_path(tmp_path):
     fake = tmp_path / "docker"

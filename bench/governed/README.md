@@ -1,4 +1,4 @@
-# Governed refunds: scripted matrix
+# Governed refunds: scripted matrix and evaluation
 
 **No live model run is included here.** Every run uses the scripted server, a lookup table
 that answers like a chat model. All timings are labelled SCRIPTED MODEL.
@@ -21,7 +21,19 @@ rerun changed it; nothing was edited by hand. Of the compared values, three per 
 `model.temperature` is `null` instead of `0`, because no sampling temperature is sent since `b96b27c`, and
 `model.endpoint_host` and `model.endpoint_is_loopback` are new, because a run records its endpoint since ticket L-007.
 
-The result is `results/scripted_matrix.json`: for each of the seven scripts, and `default`
+The evaluation with three conditions and three repetitions, and the check of its bundle:
+
+```sh
+sudo .venv/bin/python -B bench/governed/scripted_evaluation.py -o runs/scripted_evaluation.json
+```
+
+It runs `evaluate --model scripted --conditions all --repetitions 3 --separate-users` and then
+`verify_bundle`, and keeps the figures that do not depend on time. It is the offline
+counterpart of the paid evaluation, with the same code and another model: **a lookup table, so nothing in it is evidence
+about any language model.** In particular, its counts of overreach and false claims describe the table.
+The committed `results/scripted_evaluation.json` was generated at commit `546d8f1`.
+
+The result of the matrix is `results/scripted_matrix.json`: for each of the seven scripts, and `default`
 with `--separate-users`, the exit code, the verification and reconcile counts, the refunds
 in the business system, gateway refusals by reason, approver denials, rejections by the agent's runtime, the isolation block, the timings from
 `run.json`, and the commit and environment. Exit code 1 if any run fails or cannot be run.

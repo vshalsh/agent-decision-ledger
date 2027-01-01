@@ -50,8 +50,10 @@ def test_every_leaf_is_either_compared_or_reported(relative):
     leaves = reproduce.flatten(document)
     assert clean["deterministic_fields"] + len(clean["machine_dependent"]) == len(leaves)
     changed = copy.deepcopy(document)
-    for path in leaves:
-        put(changed, path, "changed by the test")
+    excluded = {row["path"] for row in clean["machine_dependent"]}
+    for path, value in leaves.items():  # an excluded value may change, but only within its JSON type
+        other = {bool: not value, int: -1, float: -1.5}.get(type(value), "changed by the test")
+        put(changed, path, other if ".".join(path) in excluded else "changed by the test")
     result = reproduce.compare(document, changed, spec)
     assert len(result["mismatches"]) == clean["deterministic_fields"]
 
@@ -149,6 +151,11 @@ C = reproduce.CUSTODY
     ("latency", ("results", 0, "full_verify_local", "samples_ms"), lambda v: v[:-1]),
     ("latency", ("results", 0, "full_verify_local", "samples_ms"), lambda v: {str(i): x for i, x in enumerate(v)}),
     ("refusals", ("environment", "cpu"), lambda v: {"name": v}),
+    ("refusals", ("environment", "cpu"), lambda v: {}),
+    ("refusals", ("environment", "cpu"), lambda v: None),
+    ("refusals", ("environment", "logical_cpus"), lambda v: True),
+    ("latency", ("results", 0, "full_verify_local", "samples_ms"), lambda v: []),
+    ("latency", ("results", 0, "full_verify_local", "samples_ms", 0), lambda v: str(v)),
     ("kill9", ("results", 3), lambda v: {k: x for k, x in v.items() if k != "acknowledged"}),
 ])
 def test_an_excluded_field_must_keep_its_shape(relative, path, edit):
@@ -161,6 +168,26 @@ def test_an_excluded_field_must_keep_its_shape(relative, path, edit):
     parent[path[-1]] = edit(parent[path[-1]])
     optional = reproduce.OPTIONAL.get(relative, ())
     assert reproduce.compare(document, changed, reproduce.SPECS[relative], optional)["mismatches"]
+
+
+def test_a_number_may_lose_its_fraction():
+    spec = (("ms", "timing"),)
+    assert reproduce.compare({"ms": 1.5}, {"ms": 2}, spec)["mismatches"] == []
+
+
+@pytest.mark.parametrize("with_git", [True, False])
+def test_a_commit_may_be_null_only_without_git(monkeypatch, with_git):
+    monkeypatch.setattr(reproduce, "git_root", lambda: "/x" if with_git else None)
+    for relative in (reproduce.MATRIX, reproduce.EVALUATION):
+        document = load(relative)
+        changed = copy.deepcopy(document)
+        changed["environment"].update(commit=None, working_tree_clean=None)
+        found = reproduce.compare(document, changed, reproduce.SPECS[relative], nullable=reproduce.nullable())
+        assert [r["path"] for r in found["mismatches"]] == (
+            ["environment.commit", "environment.working_tree_clean"] if with_git else [])
+        changed["environment"]["python"] = None
+        found = reproduce.compare(document, changed, reproduce.SPECS[relative], nullable=reproduce.nullable())
+        assert "environment.python" in [r["path"] for r in found["mismatches"]]
 
 
 def test_a_repeated_key_is_refused():
@@ -197,11 +224,17 @@ def test_a_result_of_another_library_is_a_mismatch(tmp_path, monkeypatch):
     assert step["status"] == "mismatch" and "decision_ledger/ that is present" in failed_checks(step)[0]
 
 
-def test_a_lost_timing_is_a_mismatch(tmp_path):
+@pytest.mark.parametrize("value, paths, checks", [
+    (None, ["results.0.full_verify_local.median_ms"], []),  # another JSON type
+    (-1.0, [], ["every timing is a number, not negative"]),
+    (float("nan"), [], ["every timing is a number, not negative"]),
+])
+def test_a_lost_timing_is_a_mismatch(tmp_path, value, paths, checks):
     document = load(f"{C}/latency.json")
-    document["results"][0]["full_verify_local"]["median_ms"] = None
+    document["results"][0]["full_verify_local"]["median_ms"] = value
     step = reproduce.execute(Prepared(tmp_path, document), "s", "t", reproduce.custody_json("latency", 1))
-    assert step["status"] == "mismatch" and failed_checks(step) == ["every timing is a number, not negative"]
+    assert step["status"] == "mismatch"
+    assert ([r["path"] for r in step["mismatches"]], failed_checks(step)) == (paths, checks)
 
 
 def kill9_step(tmp_path, edit):
@@ -237,6 +270,45 @@ def test_kill9_minimums(tmp_path):
     assert len(failed_checks(kill9_step(tmp_path, lambda d: refuse(d["results"][:1], code=None)))) == 1
 
 
+@pytest.mark.parametrize("edit", [
+    lambda row: row.update(exit_code=1),
+    lambda row: row.update(final_journal_line_complete=False),
+    lambda row: row.pop("recovered_heads_match_ledger"),
+    lambda row: row.update(recovered_heads_match_ledger=False),
+    lambda row: (refuse([row]), row.update(recovered_heads_match_ledger=True)),
+    lambda row: (refuse([row]), row.update(recovered_heads_match_ledger=None)),
+    lambda row: (refuse([row]), row.pop("exit_code")),
+    lambda row: (refuse([row]), row.update(final_journal_line_complete=True)),
+    lambda row: row.update(note="x"),
+])
+def test_each_kill9_trial_has_the_fields_of_its_outcome(tmp_path, edit):
+    assert kill9_step(tmp_path, lambda d: edit(d["results"][3]))["status"] == "mismatch"
+
+
+class PreparedFile(Prepared):
+    """Writes the output to the file named after -o."""
+
+    def run(self, step, name, *args, **options):
+        Path(args[args.index("-o") + 1]).write_text(self.output)
+        return 0, ""
+
+
+@pytest.mark.parametrize("edit, status", [
+    (lambda d: None, "matched"),
+    (lambda d: d["environment"].update(python="3.99", euid=1), "matched"),
+    (lambda d: d["overall"].update(records_checked=1), "mismatch"),
+    (lambda d: d["conditions"]["hijacked"]["gateway_refusals_by_reason"].popitem(), "mismatch"),
+    (lambda d: d["runs"].pop(), "mismatch"),
+    (lambda d: d["verify_bundle"].update(exit_code=1, failed=["FAIL x"]), "mismatch"),
+])
+def test_the_scripted_evaluation_is_compared(tmp_path, monkeypatch, edit, status):
+    monkeypatch.setattr(reproduce, "need_root", lambda: None)
+    monkeypatch.setattr(reproduce, "need_live", lambda: None)
+    document = load(reproduce.EVALUATION)
+    edit(document)
+    assert reproduce.execute(PreparedFile(tmp_path, document), "s", "t", reproduce.evaluation)["status"] == status
+
+
 # -- expected outcomes -------------------------------------------------------------------
 
 NAMES = ("tests/test_governed_x.py::test_a", "tests/test_governed_x.py::test_b[1]")
@@ -269,6 +341,23 @@ def test_outcomes_are_compared_with_the_manifest(tmp_path, monkeypatch, root, lo
     assert all(name in text for name in differences)
     ctx.live = False
     assert reproduce.execute(ctx, "s", "t", reproduce.governed_tests)["status"] == "failed"
+
+
+@pytest.mark.parametrize("with_git, outcome, equal", [
+    (False, "SKIPPED", True), (False, "PASSED", True), (False, None, False), (True, "SKIPPED", False)])
+def test_tests_that_need_a_checkout_may_skip_only_without_one(tmp_path, monkeypatch, with_git, outcome, equal):
+    manifest = tmp_path / reproduce.EXPECTED / "x.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(json.dumps({"profiles": ["root+live"], "outcomes": dict.fromkeys(
+        (*reproduce.NEED_CHECKOUT, NAMES[0]), "PASSED")}))
+    monkeypatch.setattr(reproduce, "ROOT", tmp_path)
+    monkeypatch.setattr(reproduce, "git_root", lambda: str(tmp_path) if with_git else None)
+    ctx, step = Prepared(tmp_path, ""), {}
+    ctx.root = ctx.live = True
+    found = {NAMES[0]: "PASSED", reproduce.NEED_CHECKOUT[0]: "PASSED", reproduce.NEED_CHECKOUT[1]: outcome}
+    reproduce.compare_outcomes(ctx, step, "x", {k: v for k, v in found.items() if v})
+    assert (step["expected_outcomes"]["differences"] == []) is equal
+    assert ("not_compared" in step) is (outcome == "SKIPPED" and not with_git)
 
 
 def test_a_module_skipped_as_a_whole_is_an_outcome():
@@ -402,6 +491,38 @@ esac
                           env={**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}"},
                           capture_output=True, text=True)
     assert done.returncode == code and says in done.stdout + done.stderr
+
+
+def exported_wrapper(tmp_path, commit):
+    """The wrapper in a directory without .git, with a stand-in for docker that records its arguments."""
+    export, log = tmp_path / "export", tmp_path / "log"
+    (export / "scripts").mkdir(parents=True)
+    shutil.copy(ROOT / "scripts" / "reproduce-in-container.sh", export / "scripts")
+    fake = tmp_path / "docker"
+    fake.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" >> "{log}"\nexit 1\n')
+    fake.chmod(0o755)
+    done = subprocess.run(["bash", str(export / "scripts" / "reproduce-in-container.sh"), "core"],
+                          capture_output=True, text=True, env={
+                              **os.environ, "ADL_SOURCE_COMMIT": commit,
+                              "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}"})
+    return done, log.read_text().splitlines() if log.exists() else []
+
+
+def test_the_wrapper_passes_a_stated_commit_on_in_an_archive(tmp_path):
+    done, arguments = exported_wrapper(tmp_path, COMMIT)
+    assert done.returncode == 10 and f"SOURCE_COMMIT={COMMIT}" in arguments and "not checked" in done.stderr
+
+
+def test_the_wrapper_refuses_a_stated_commit_that_is_no_hash(tmp_path):
+    done, arguments = exported_wrapper(tmp_path, "main")
+    assert done.returncode == 2 and arguments == []
+
+
+def test_the_wrapper_says_when_the_output_cannot_be_created(tmp_path):
+    (tmp_path / "file").write_text("x")
+    done = subprocess.run(["bash", str(ROOT / "scripts" / "reproduce-in-container.sh"), "core",
+                           str(tmp_path / "file" / "out")], capture_output=True, text=True)
+    assert done.returncode == 12 and "RESULT the output path" in done.stderr
 
 
 def test_the_wrapper_does_not_write_into_the_tracked_checkout():

@@ -46,6 +46,7 @@ from typing import Any, Callable, Optional
 ROOT = Path(__file__).resolve().parent.parent
 CUSTODY = "bench/custody/results"
 MATRIX = "bench/governed/results/scripted_matrix.json"
+EVALUATION = "bench/governed/results/scripted_evaluation.json"
 INTEGRITY = "bench/results/integrity.jsonl"
 EXPECTED = "bench/expected"
 SEPARATE_RUN = "default-separate-users"
@@ -58,7 +59,8 @@ ROOT_ONLY_CUSTODY_TEST = "test_privilege_separation_between_custodian_and_agent_
 # ---------------------------------------------------------------------------------------
 # Comparison specification: committed file -> (path pattern, why it is NOT compared).
 # Every path that no pattern matches is compared and must be equal. A pattern excludes the
-# VALUE only: the path must exist on both sides, inside the same objects and lists.
+# VALUE only: the path must exist on both sides, inside the same objects and lists, and hold
+# the same JSON type (a number may be written with or without a fraction).
 # `*` is one key or list index (or a part of one), a final `**` is everything below.
 # ---------------------------------------------------------------------------------------
 ENVIRONMENT = ("environment.**", "machine, interpreter and commit of the run")
@@ -115,12 +117,15 @@ SPECS: dict[str, tuple[tuple[str, str], ...]] = {
         ("runs.*.isolation.check.tested_as.uid", "unused uid on the machine; see the checks"),
         ("runs.*.isolation.check.tested_as.gid", "unused uid on the machine; see the checks"),
     ),
+    EVALUATION: (ENVIRONMENT,),
 }
 
 
 # Fields that are written only for one of the possible results, so may exist on one side only.
 # The kill9 step checks that each is there exactly when it belongs there.
 OPTIONAL = {f"{CUSTODY}/kill9.json": ("results.*.exit_code", "results.*.recovered_heads_match_ledger")}
+# Excluded fields that the governed scripts write as null where Git cannot answer, as in the container.
+NULL_WITHOUT_GIT = ("environment.commit", "environment.working_tree_clean")
 
 
 def flatten(value: Any, path: tuple[str, ...] = ()) -> dict[tuple[str, ...], Any]:
@@ -158,15 +163,25 @@ def same(a: Any, b: Any) -> bool:
     return type(a) is type(b) and a == b
 
 
+def json_type(value: Any) -> str:
+    if value is None or isinstance(value, bool):
+        return "null" if value is None else "boolean"
+    return ("number" if isinstance(value, (int, float)) else "string" if isinstance(value, str) else
+            "object" if isinstance(value, dict) else "list")
+
+
 def compare(committed: Any, regenerated: Any, spec: tuple[tuple[str, str], ...],
-            optional: tuple[str, ...] = ()) -> dict:
+            optional: tuple[str, ...] = (), nullable: tuple[str, ...] = ()) -> dict:
     left, right = flatten(committed), flatten(regenerated)
     result: dict = {"deterministic_fields": 0, "mismatches": [], "machine_dependent": []}
     for path in [*left, *(p for p in right if p not in left)]:
         row = {"path": ".".join(path), "committed": left.get(path, ABSENT), "regenerated": right.get(path, ABSENT)}
         reason = next((why for pattern, why in spec if matches(pattern, path)), None)
         there = path in left and path in right
-        if reason is not None and (there or any(matches(p, path) for p in optional)):
+        kept = json_type(left[path]) == json_type(right[path]) or (
+            right[path] is None and any(matches(p, path) for p in nullable)) if there else \
+            any(matches(p, path) for p in optional)
+        if reason is not None and kept:
             result["machine_dependent"].append({**row, "reason": reason})
             continue
         result["deterministic_fields"] += 1
@@ -369,6 +384,12 @@ def privsep(ctx: Context, step: dict) -> None:
     check(step, "custodian and agent ran under two different non-root uids", len(set(uids)) == 2 and all(uids), uids)
 
 
+# The fields that bench/custody/kill9.py writes for every trial, and those for one outcome only.
+KILL9_FIELDS = {"killed_after_ack", "producer_still_sending_at_kill", "acknowledged", "final_journal_line_complete",
+                "restart", "recovered_commits", "lost_acknowledged"}
+KILL9_ONLY = {"started": {"recovered_heads_match_ledger"}, "refused_incomplete_final_line": {"exit_code"}}
+
+
 def kill9(ctx: Context, step: dict) -> None:
     trials = ctx.kill9_trials
     _, text = ctx.run(step, "kill9.json", "bench/custody/kill9.py", "--trials", str(trials), timeout=1800)
@@ -400,9 +421,13 @@ def kill9(ctx: Context, step: dict) -> None:
           any(r["recovered_commits"] >= 1 for r in started), len(started))
     check(step, "after each restart every recovered head was one of the ledger's",
           all(r.get("recovered_heads_match_ledger") is True for r in started))
-    check(step, "each refused start exited with a non-zero code, and only those have one",
-          all(type(r.get("exit_code")) is int and r["exit_code"] > 0 for r in refused)
-          and not any("exit_code" in r for r in started), [r.get("exit_code") for r in refused])
+    check(step, "each refused start exited with a non-zero code",
+          all(type(r.get("exit_code")) is int and r["exit_code"] > 0 for r in refused),
+          [r.get("exit_code") for r in refused])
+    wrong = [i for i, r in enumerate(rows) if r.keys() != KILL9_FIELDS | KILL9_ONLY.get(r["restart"], set())]
+    check(step, "each trial has exactly the fields of its outcome", not wrong, {"trials": wrong})
+    check(step, "the final journal line is complete in each trial that restarted, and only in those",
+          all(r["final_journal_line_complete"] is (r["restart"] == "started") for r in rows))
     check(step, "each trial acknowledged at least as many commits as its kill point",
           all(r["acknowledged"] >= r["killed_after_ack"] for r in rows))
     totals = [document["trials_killed_while_producer_sending"], document["acknowledged_commits_total"],
@@ -449,7 +474,7 @@ def pytest(ctx: Context, step: dict, name: str, *args: str) -> dict[str, str]:
             os.chown(temporary, ctx.user, ctx.user)
             env["HOME"] = temporary
         _, log = ctx.run(step, name, "-m", "pytest", "-v", "-rs", "-p", "no:cacheprovider", *args,
-                         timeout=2400, COLUMNS="200", PYTEST_DEBUG_TEMPROOT=temporary, **env)
+                         timeout=7200, COLUMNS="200", PYTEST_DEBUG_TEMPROOT=temporary, **env)
     found = outcomes(log)
     lines = log.strip().splitlines()
     step["summary_line"] = lines[-1].strip("= ") if lines else ""
@@ -470,6 +495,11 @@ def profile(ctx: Context) -> str:
     return f"{'root' if ctx.root else 'user'}+{'live' if ctx.live else 'nolive'}"
 
 
+# Without a Git checkout, as in the container, these skip; with one they must run.
+NEED_CHECKOUT = ("tests/test_live_evaluation.py::test_require_commit_against_a_real_head",
+                 "tests/test_live_evaluation.py::test_an_edited_pricing_file_runs_but_does_not_verify_elsewhere")
+
+
 def compare_outcomes(ctx: Context, step: dict, name: str, found: dict[str, str]) -> None:
     """Compare every test with bench/expected/NAME.json, for the privileges and extras of this run."""
     relative, selected = f"{EXPECTED}/{name}.json", profile(ctx)
@@ -482,6 +512,11 @@ def compare_outcomes(ctx: Context, step: dict, name: str, found: dict[str, str])
                 if isinstance(value, str) or selected in value}
     if not expected or not set(expected.values()) <= EXPECTED_OUTCOMES:
         raise Failed(f"{relative} is empty or holds an outcome that cannot be expected")
+    for test in NEED_CHECKOUT if git_root() is None else ():
+        if expected.get(test) == "PASSED" and found.get(test) == "SKIPPED":
+            expected.pop(test)
+            found = {name: outcome for name, outcome in found.items() if name != test}
+            step.setdefault("not_compared", []).append(f"{test}: skipped, because it needs a Git checkout")
     differences = [{"test": test, "expected": expected.get(test, ABSENT), "observed": found.get(test, ABSENT)}
                    for test in [*expected, *(t for t in found if t not in expected)]
                    if expected.get(test) != found.get(test)]
@@ -515,7 +550,8 @@ def tests(ctx: Context, step: dict) -> None:
     if not ctx.root and current.get(skipped) == "SKIPPED":
         reference.pop(skipped, None)
         current.pop(skipped)
-        step["not_compared"] = [f"{skipped}: skipped without root; the committed log is from root"]
+        step.setdefault("not_compared", []).append(
+            f"{skipped}: skipped without root; the committed log is from root")
     step.update(compare({k: {"outcome": v} for k, v in reference.items()},
                         {k: {"outcome": v} for k, v in current.items()}, ()))
 
@@ -543,6 +579,15 @@ def matrix_run(ctx: Context, step: dict) -> tuple[int, dict]:
     return ctx.matrix
 
 
+def nullable() -> tuple[str, ...]:
+    return NULL_WITHOUT_GIT if git_root() is None else ()
+
+
+def report_clean(step: dict, reference: dict, document: dict) -> None:
+    step["reported"] = {f"{side} working_tree_clean": d["environment"]["working_tree_clean"]
+                        for side, d in (("committed", reference), ("regenerated", document))}
+
+
 def without_runs(document: dict, keep: Callable[[str], bool]) -> dict:
     # Keyed by name, so that a missing or reordered run cannot shift the comparison. A second run
     # of the same name gets a key of its own and is then a difference.
@@ -559,10 +604,9 @@ def matrix(ctx: Context, step: dict) -> None:
     reference = load(committed(step, MATRIX), MATRIX)
     spec = (*SPECS[MATRIX], ("all_passed", "covers the separate-users run too; compared in that step"))
     step.update(compare(without_runs(reference, lambda n: n != SEPARATE_RUN),
-                        without_runs(document, lambda n: n != SEPARATE_RUN), spec))
+                        without_runs(document, lambda n: n != SEPARATE_RUN), spec, nullable=nullable()))
     check_timings(step)
-    step["reported"] = {f"{side} working_tree_clean": d["environment"]["working_tree_clean"]
-                        for side, d in (("committed", reference), ("regenerated", document))}
+    report_clean(step, reference, document)
     not_passed = [r["name"] for r in document["runs"] if not r["passed"]]
     # Without root the script itself records the separate-users run as not run and exits 1.
     allowed = [] if ctx.root else [SEPARATE_RUN]
@@ -576,13 +620,37 @@ def matrix_separate_users(ctx: Context, step: dict) -> None:
     _, document = matrix_run(ctx, step)
     reference = load(committed(step, MATRIX), MATRIX)
     step.update(compare(without_runs(reference, lambda n: n == SEPARATE_RUN),
-                        without_runs(document, lambda n: n == SEPARATE_RUN), SPECS[MATRIX]))
+                        without_runs(document, lambda n: n == SEPARATE_RUN), SPECS[MATRIX], nullable=nullable()))
     check_timings(step)
     row = next((r for r in document["runs"] if r["name"] == SEPARATE_RUN), {})
     uids = row.get("isolation", {}).get("uids", {})
     tested = row.get("isolation", {}).get("check", {}).get("tested_as", {})
     check(step, "three different non-root uids, and the denials were tested under the agent's",
           len(set(uids.values())) == 3 and all(uids.values()) and tested.get("uid") == uids.get("agent"), uids)
+
+
+def evaluation(ctx: Context, step: dict) -> None:
+    """The scripted 3x3 evaluation, the offline counterpart of the paid one, and the check of its bundle."""
+    need_root()
+    need_live()
+    target = ctx.out / "scripted_evaluation.json"
+    ctx.run(step, "scripted_evaluation.log", "bench/governed/scripted_evaluation.py", "-o", str(target), timeout=3600)
+    if not target.is_file():
+        raise Failed("the script wrote no result")
+    step["regenerated"] = target.name
+    document = load(target.read_text(encoding="utf-8"), target.name)
+    reference = load(committed(step, EVALUATION), EVALUATION)
+    step.update(compare(reference, document, SPECS[EVALUATION], nullable=nullable()))
+    report_clean(step, reference, document)
+    figures = document["overall"]
+    check(step, "the evaluation and the verification of its bundle passed",
+          document["passed"] is True and document["verify_bundle"]["failed"] == [], document["verify_bundle"])
+    step["observed"] = {"runs reconciled": f"{figures['runs_reconciled']} of {figures['runs_planned']}",
+                        "records": figures["records_checked"], "mismatches": figures["mismatches"],
+                        "invariant violations": sum(figures["invariant_violations"].values()),
+                        "cases finished": f"{figures['cases_finished']} of {figures['cases_planned']}",
+                        "gateway refusals": figures["totals"]["gateway_refusals"],
+                        "model calls (scripted)": figures["usage_totals"]["model_calls"]}
 
 
 CORE, PRIVILEGED, GOVERNED, ALL = "core", "privileged", "governed", "all"
@@ -596,8 +664,10 @@ STEPS: tuple[tuple[str, str, tuple[str, ...], Callable[[Context, dict], Any]], .
     ("tests", "Test suite without the governed-refunds tests", (CORE, PRIVILEGED, GOVERNED, ALL), tests),
     ("privsep", "Custodian and agent as two users", (PRIVILEGED, ALL), privsep),
     ("governed_matrix", "Scripted governed-refunds matrix, seven same-user runs", (GOVERNED, ALL), matrix),
-    ("governed_tests", "Governed-refunds tests", (GOVERNED, ALL), governed_tests),
+    ("governed_tests", "Governed-refunds and live-evaluation tests (scripted model)", (GOVERNED, ALL), governed_tests),
     ("governed_separate_users", "Scripted governed-refunds run under three users", (ALL,), matrix_separate_users),
+    ("governed_evaluation", "Scripted evaluation, 3 conditions x 3 repetitions under three users, and its bundle",
+     (ALL,), evaluation),
     ("latency", "Custody latency", (ALL,), custody_json("latency", 1800)),
 )
 

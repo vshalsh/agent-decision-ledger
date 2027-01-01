@@ -28,15 +28,12 @@ Everything that changes a file happens here, before anything is reproduced.
 
 2. Set the version in `pyproject.toml`, `CITATION.cff` and `.zenodo.json` to the same value,
    and give the release a section in `CHANGELOG.md`. Leave out the DOI: it does not exist yet.
-3. `test_release_metadata_agrees` in `tests/test_reproduce_tester.py` requires that `CITATION.cff` has no
-   `doi:` or `date-released:`. Relax it now. Otherwise the follow-up commit of section 4 fails
-   in CI, or has to change a test.
-4. If tests were added or removed since `bench/expected/` was written, write it again
+3. If tests were added or removed since `bench/expected/` was written, write it again
    ([REPRODUCING.md](../REPRODUCING.md#expected-test-outcomes)).
-5. If a committed result is out of date, regenerate it in a commit that says what changed.
+4. If a committed result is out of date, regenerate it in a commit that says what changed.
    The commit inside a result file (`environment.commit`) is always an earlier one: the file
    was committed after the run.
-6. Merge, and wait until every CI job on `main` is green, `reproduce` included.
+5. Merge, and wait until every CI job on `main` is green, `reproduce` included.
 
 ## 3. Reproduce the exact commit, then tag it
 
@@ -54,7 +51,8 @@ test "$(git rev-parse HEAD)" = "$commit" && echo unchanged
 `.venv` is the environment of REPRODUCING.md, "One command", installed from the lock files of
 this commit. Each of the three runs must **exit 0** and print `REPRODUCED at` with this commit. The container
 runs add `commit not checked`, because the image has no Git; the wrapper read the commit from the
-clean checkout. Any other status, also `REPRODUCED WITH LOCAL CHANGES` or `REDUCED`,
+clean checkout. The citation rests on the third run, in which `reproduce.py` itself read the commit and
+the state of the tree from Git. Any other status, also `REPRODUCED WITH LOCAL CHANGES` or `REDUCED`,
 is not enough. If something differs, find out why, fix it through section 2, and repeat
 this section on the new commit. Any new commit, however small, means repeating it.
 
@@ -107,5 +105,16 @@ diff -r --exclude=.git tag archive/*/ && echo "archive equals tag"
 
 File names on Zenodo may differ slightly. `diff` must print nothing. The archive has no `.git`,
 so `reproduce.py` run from it reports `REPRODUCED AT AN UNKNOWN COMMIT` and exits 5. This comparison is what
-connects the two. After it, `ADL_SOURCE_COMMIT` may be set to the commit; the report then
-names it with `commit not checked`.
+connects the two. After it, `ADL_SOURCE_COMMIT` may be set to the commit, for either way of running.
+`sudo` drops the variable unless it is passed on its own command line:
+
+```sh
+cd archive/*/
+commit=$(git -C ../../tag rev-parse HEAD)
+ADL_SOURCE_COMMIT=$commit scripts/reproduce-in-container.sh governed
+sudo env "ADL_SOURCE_COMMIT=$commit" .venv/bin/python -B scripts/reproduce.py --tier all   # with its own .venv
+```
+
+The report then names the commit with `commit not checked` and exits 0 if nothing differed. Any
+hash would be accepted there, so such a result is only as good as the comparison above and whoever
+made it. It supplements the run from the tagged checkout in section 3 and does not replace it.
