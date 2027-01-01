@@ -51,7 +51,16 @@ The first line of `summary.txt` has the status. The first row that applies wins.
 | 4 | `REPRODUCED (REDUCED: 1 of 50 kill -9 trials)` | nothing differed, in a run made smaller with `--kill9-trials` |
 | 5 | `REPRODUCED WITH LOCAL CHANGES` | nothing differed, but the files are not those of a commit; the changed ones are listed, committed evidence first |
 | 5 | `REPRODUCED AT AN UNKNOWN COMMIT` | nothing differed, but there is no Git checkout to name a commit, as in an unpacked archive |
-| 0 | `REPRODUCED at <commit>` | every step of the tier ran in full, from a clean tree, and nothing differed |
+| 0 | `REPRODUCED at <commit>` | every step of the tier ran, from a clean tree, and nothing differed |
+
+**The status also says what makes a result weaker.** These notes change no exit code, and a result without one has none of
+these weaknesses:
+
+| Note | Meaning |
+|---|---|
+| `commit not checked` | the commit was stated by the caller, see below |
+| `6 tests skipped` | so many tests did not run. The summary names each with its reason. As root in a full clone with the `live` extra none is skipped. An ordinary user skips those that need root, a shallow clone six that need an earlier commit, and the container those and three more |
+| `on Python 3.14.4` | another version than 3.12, see [supported platforms](#supported-platforms). If something differed, the summary says that 3.12 is the tested version |
 
 **Only exit code 0 supports a citation**, and only for the tier named in the same line. The line lists no
 other tier; the steps not run are at the end of the summary.
@@ -89,9 +98,10 @@ After those three nothing is known about the evidence.
   refused to start have different ones.
 - The outcome of every test, with [`bench/expected/`](bench/expected/). A test that is missing, new, skipped or failing
   where the list says otherwise is a mismatch and is named. So is a test file that no list names, or that defines tests
-  under a name pytest does not collect. Six named tests may skip in an incomplete copy, and the summary then names them:
-  two without a Git checkout, and four where commit `b1441f1` is missing, whose code they run or compare with. In the
-  container and in an unpacked archive that is all six; in a shallow clone it is the four.
+  under a name pytest does not collect. Nine named tests may skip in an incomplete copy, and the summary then names them:
+  six where commit `b1441f1` or `6c1b0cb` is missing, whose code they run or compare with, two without a Git checkout,
+  and one without the recorded live evidence, which the image leaves out. In a shallow clone that is the six, in an unpacked
+  archive eight, and in the container all nine.
 
 **It does not mean** that the timings were similar, that the tests or scripts check the right thing, that a
 claim holds beyond its "Does not show" column, or that a live language model run was repeated.
@@ -115,6 +125,32 @@ writes nothing if a test fails or a test file gives no outcome. After a merge co
 **Which list a test file goes into** follows from the file: if it imports a package of the `live` extra, or calls
 `pytest.importorskip` for one, it goes into `governed_tests.json`, otherwise into `tests.json`. Nothing in `reproduce.py` needs
 editing for a new file, but until the lists are written again the reproduction fails and names it.
+
+## Supported platforms
+
+**Supported and tested: Linux x86_64 with CPython 3.12**, by the project's own runs and by CI.
+The exit codes are the same on other versions, and the result names the version.
+
+| Environment | What was run | Outcome |
+|---|---|---|
+| CPython 3.12, Linux x86_64 | tier `all`, here on 2 CPUs and in the CI job `reproduce` | reproduced |
+| CPython 3.13.18 and 3.14.6, Linux x86_64, 2 CPUs, run here at `6e26c26` with the locked packages, as root | the complete test suite, 1,288 tests; not the evidence scripts | as on 3.12: 1,287 passed, 1 expected failure, none skipped |
+| CPython 3.14.4, Ubuntu, kernel 7.0, 12 CPUs, run by the repository owner at `416e631` | tier `all` | all evidence steps matched; **2 of 655 governed tests failed**, so `NOT REPRODUCED`. Causes below; that machine has not rerun it since the fixes |
+
+The lock files were resolved for 3.12. Their hashes also cover wheels for 3.13 and 3.14: both installed here with
+`--require-hashes --only-binary :all:`.
+
+The two failures on the owner's machine, both fixed since:
+
+- `test_second_start_under_load_is_refused_and_one_row_is_paid`: one of eight clients lost its first request and with it 30 answers.
+  The gateway let only five connections wait, the default of Python's `socketserver`. When a burst overflows that queue, Linux
+  delays some clients and resets others that believed they were connected. It does not depend on the Python version. Here it took 16
+  clients to see a reset; that eight are enough on 12 CPUs is an inference, because the log of that run does
+  not hold the error the client saw. The queue now holds 128, a test sends bursts from 32 clients, and a client that loses its
+  gateway prints why. No refund was paid twice in any run here, and all 210 answers
+  in the owner's run name the same receipt.
+- `test_workflow_shows_the_digests`: a step of a workflow file calls `python`, as on a GitHub runner, and stock Ubuntu has only
+  `python3`. The tests now put their own interpreter on the path of such steps.
 
 ## Claims
 
@@ -247,11 +283,19 @@ mutations above can.
 ## Live model evaluation
 
 Twelve paid runs of the workflow `Live agent run` are on record. `scripts/reproduce.py` covers none of them: a live run
-cannot be repeated with the same result, only its recorded evidence can be checked again.
+cannot be repeated with the same result, only its recorded evidence can be checked again. The tests that it runs include that
+check for the committed bundles.
 
 **Eleven evaluations of 2027-01-01** made bundles that can be verified again. Their figures, digests and limits are in
-[evidence/README.md](evidence/README.md#live-evaluation-runs). The bundles are not in this repository yet. Whoever has
-downloaded them checks them with the code of the two commits that made them:
+[evidence/README.md](evidence/README.md#live-evaluation-runs). Four of the bundles are in [evidence/live/](evidence/live/). In a
+full clone this checks them with the code of the two commits that made them, in a few seconds. **It verifies recorded
+evidence and runs no model**:
+
+```sh
+python3 -B scripts/verify_live_evidence.py
+```
+
+Whoever has downloaded the others as well checks all eleven:
 
 ```sh
 git worktree add --detach ../adl-b1441f1 b1441f1f09d1076125a9a8d68775fd1329cc9489
@@ -303,13 +347,13 @@ What an availability statement in a paper can say, and what it must not leave ou
 | "Reproduced" | The scripts were run again and every value not declared machine-dependent, and every test outcome, equals what is committed. It does not mean that the scripts or tests check the right thing, that timings were similar, that anyone independent ran it, or that a claim holds beyond its "Does not show" column |
 | Scripted model | All governed results in `bench/` come from a lookup table in place of a language model. They show what the controls and the verifiers do, and nothing about any model |
 | First live run | It cannot be verified again: its keys were discarded and its artifact expires. It can be cited as a job that ran, not as evidence that a reader can check |
-| Live evaluations of 2027-01-01 | Until the bundles are published, a reader can check only the job logs. Afterwards: that the recorded evidence is consistent and has the digest printed in the job log, not that the model would behave the same way again |
+| Live evaluations of 2027-01-01 | For the seven whose bundles are not committed, a reader can check only the job logs. For the four others: that the recorded evidence is consistent and has the digest printed in the job log, not that the model would behave the same way again |
 | Clean tree | The check asks Git. A file that Git was told to ignore (`.gitignore`, `--assume-unchanged`, `--skip-worktree`) and a change undone before the end of the run are not seen |
 | `commit not checked` | The commit was stated by the caller and compared with nothing. Cite a run from a Git checkout of the tagged commit with a clean tree instead |
 | Expected tests | The list in `bench/expected/` is itself a committed file. A commit that removes a test and its line is reproduced without complaint; only the history and review show it |
 | Subtests | Checks that a test makes as subtests are not counted. Fewer of them would not be noticed |
 | Library version | Only the custody results record which `decision_ledger/` they were measured on. The integrity result does not, and the governed results name only the commit, which is reported and not compared |
-| Platform | Linux with Git and `openssl`; the two-user and three-user runs need root. The lock files are for x86_64 and CPython 3.12. macOS, Windows and other architectures are not covered |
+| Platform | Linux with Git and `openssl`; the two-user and three-user runs need root. The lock files are for x86_64 and CPython 3.12; other versions are under "Supported platforms". macOS, Windows and other architectures are not covered |
 
 ## Performance benchmarks (reserved for L-008)
 

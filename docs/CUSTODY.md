@@ -244,6 +244,11 @@ protected.
   The verifier must know which id to expect.
 - **One custodian, no replication.** While it is down nothing can be committed or checked.
   There is no rate limit or connection limit.
+- **Bursts of clients.** Only five connections can wait to be accepted. If more clients connect at the same
+  moment, Linux delays some by a second or more and resets others after they have sent their request. With 32
+  clients committing at once, 131 of 320 requests were reset on a machine with two CPUs. The client does not
+  try again. A commit without an answer may or may not have been accepted; `adl custody status` shows which.
+  Commits by a few producers, or one after the other, are not affected.
 - **Oversized records.** A record that does not fit in one 8 MiB request cannot be
   committed, and neither can anything after it.
 - **fsync** is as strong as the platform makes it. On macOS it does not force the drive's

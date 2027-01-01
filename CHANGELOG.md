@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased — portability and recorded evidence
+
+- Example gateway: 128 connections can wait instead of 5. A burst of clients could overflow the queue, and Linux then reset some
+  requests. The client tries again, at most five times, only if the connection is turned down, and never sends a request
+  twice. It records such attempts, and its errors say what happened.
+- The checkpoint custodian has the same queue of 5. It is unchanged, and the limit is documented in `docs/CUSTODY.md`.
+- Tests that run steps of the workflow no longer need a `python` command on the system.
+- `reproduce.py` prints Python version, platform and CPU count. Its result names a Python version other than the tested 3.12 and
+  the number of skipped tests. Exit codes are unchanged. `REPRODUCING.md` lists the platforms and what was seen on each.
+- The bundles of four paid runs are committed below `evidence/live/`. `scripts/verify_live_evidence.py` without arguments
+  checks them, with the code of the commits that made them. It runs no model. An edited file there is named as modified evidence.
+
 ## Unreleased — release preparation
 
 - `reproduce.py` decides from the content of a test file which step it belongs to, so a new file needs no
@@ -9,7 +21,7 @@
   A scripted model and a scripted adversary, not evidence about any language model.
 - The container wrapper exits 12 if there is a `.git` that Git cannot read, instead of treating the checkout as an unpacked archive.
 - `evidence/README.md` lists the paid live runs, among them three evaluations of `probe` and `tampered`. `evidence/live/digests.json` holds the SHA-256 of their bundles, and
-  `scripts/verify_live_evidence.py` checks downloaded bundles against it. The bundles are not committed yet.
+  `scripts/verify_live_evidence.py` checks downloaded bundles against it.
 - The tests and steps that make a scripted bundle in a process of their own no longer pass on the variables that GitHub Actions sets.
   A bundle made at an older commit recorded the workflow run around it, and the verifier rejected it, as it should. The verifier is unchanged.
 - CI: the `reproduce` job fetches the whole history and has more time.

@@ -50,8 +50,9 @@ test "$(git rev-parse HEAD)" = "$commit" && echo unchanged
 
 `.venv` is the environment of REPRODUCING.md, "One command", installed from the lock files of
 this commit. Each of the three runs must **exit 0** and print `REPRODUCED at` with this commit. The container
-runs add `commit not checked`, because the image has no Git; the wrapper read the commit from the
-clean checkout. The citation rests on the third run, in which `reproduce.py` itself read the commit and
+runs add `commit not checked` and the number of skipped tests, because the image has no Git; the wrapper read the
+commit from the clean checkout. The third run must add nothing: no skipped tests and no Python version, which means a full
+clone, root and Python 3.12. The citation rests on the third run, in which `reproduce.py` itself read the commit and
 the state of the tree from Git. Any other status, also `REPRODUCED WITH LOCAL CHANGES` or `REDUCED`,
 is not enough. If something differs, find out why, fix it through section 2, and repeat
 this section on the new commit. Any new commit, however small, means repeating it.

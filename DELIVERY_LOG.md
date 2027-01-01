@@ -139,3 +139,24 @@ manipulate the requests inside the agent process.
   2027-04-01. The container run needs Docker and was not made on the development machine; CI makes it. Before the tag,
   [docs/RELEASE.md](docs/RELEASE.md) asks for the digest of the base image and a last full run at the exact commit.
 - Still open from before: N6 of L-007b (an interruption after the last run is rejected by the verifier).
+
+## L-012 record: portability and recorded evidence (2027-01-02)
+
+Branch `L-012-portability-and-evidence`, from L-011. Status: built; awaiting system test and the gate.
+
+The owner ran tier `all` at `416e631` on his own laptop (Ubuntu, CPython 3.14.4, 12 CPUs). Every evidence step matched and two
+of 655 governed tests failed, so the result was `NOT REPRODUCED`.
+
+- **One client of eight lost its answers.** The example gateway let five connections wait, the default of `socketserver`. Measured
+  here with CPython 3.12 and 3.14: in a burst from 16 or 32 clients the queue overflows and some requests are reset, and the number of lost clients
+  equals the kernel's count of failed SYN cookies in every round. With a queue of 128 none is lost. With eight clients on 2 CPUs there
+  were only delays of one second, no reset, so the last step to the owner's failure is an inference. Payments were never affected.
+  Fixed in the gateway; the client repeats only the opening of a connection.
+- **A workflow step called `python`**, which stock Ubuntu does not have. Reproduced without that command, and fixed in the test helper.
+- `reproduce.py` names another Python version than 3.12 and skipped tests in its result. A shallow clone could
+  exit 0 with a plain `REPRODUCED` although four tests had skipped.
+- The complete test suite also passes here on CPython 3.13.18 and 3.14.6, with the locked packages.
+- Four of the eleven bundles are committed. `scripts/verify_live_evidence.py` was run on real bundles for the first time and passed
+  on all four; it needed no correction. New: it runs without arguments, and also compares the two files beside each bundle with it.
+- Open: the custodian has the same queue of five and was left alone, because the library is frozen (`docs/CUSTODY.md`, Limits). The
+  seven other bundles are not committed, and GitHub deletes them on 2027-04-01. The owner's machine has not rerun the fixed version.

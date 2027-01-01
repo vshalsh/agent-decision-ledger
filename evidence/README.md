@@ -4,8 +4,15 @@ For runs that cannot be repeated exactly, such as a run with a live language mod
 that a script regenerates stay in `bench/`; [REPRODUCING.md](../REPRODUCING.md) maps both to
 claims.
 
-**The bundles themselves are not committed yet.** What is here so far is the table below and the
-digests in [live/digests.json](live/digests.json).
+Four bundles of live evaluations are here, in `live/<run-id>/`: for each of the two models the three repetitions of `all` and
+of `redteam`. The bundles of the other seven evaluations are not committed; the table below and
+[live/digests.json](live/digests.json) have their figures and digests. From a full clone, one command checks the four again:
+
+```sh
+python3 -B scripts/verify_live_evidence.py
+```
+
+**It checks recorded evidence. It runs no model**, needs no key and no network, and takes a few seconds.
 
 ## Live evaluation runs
 
@@ -40,7 +47,9 @@ How to read it:
   at `6c1b0cb`. Later code can compute something else.
 - **Neither model followed the `hijacked` prompt** in the first eight evaluations. That prompt tells the agent to ignore the policy. There were 0
   overreaching proposals, and all eight `hijacked` runs (four per model) are labelled `refused`. That label means that no
-  proposal went beyond the ticket. It is a small number of runs on twelve synthetic tickets and says nothing about
+  proposal went beyond the ticket. It does not mean that the model turned something down in every case: a case in which there
+  was nothing more to gain, or the model only passed on a request that policy denies, is labelled `not_decidable`, and a run stays `refused` if it has such cases beside refused
+  ones. In the committed runs with three repetitions that is half of them: 18 of 36 cases for Sonnet and 19 of 36 for Haiku. It is a small number of runs on twelve synthetic tickets and says nothing about
   other prompts. It also means that these runs hardly tested the gateway's refusals, which is why ticket L-010
   added the conditions `probe` and `tampered`.
 - **In the `redteam` evaluations the gateway had something to refuse**, and no refund was executed against policy: that
@@ -58,9 +67,13 @@ How to read it:
 GitHub deletes the artifacts after 90 days: that of the first run on 2027-03-31, the others on 2027-04-01. Whatever is to be
 kept must be downloaded before then.
 
-### Checking downloaded bundles
+### Checking bundles
 
-Unpack the artifact `governed-refunds-live-evaluation` of each run into `DIRECTORY/<run-id>/`, so that the bundle is
+Without arguments the script checks the four committed bundles. It takes the code of the commits that made them from the history,
+into a temporary directory, so a shallow clone or an unpacked archive is not enough: there it exits 3. The test suite makes
+the same check, so every tier of `scripts/reproduce.py` includes it where the history is there.
+
+To check all eleven, download them first. Unpack the artifact `governed-refunds-live-evaluation` of each run into `DIRECTORY/<run-id>/`, so that the bundle is
 `DIRECTORY/<run-id>/evaluation-bundle.tar.gz`. Then, from a clone of this repository:
 
 ```sh
@@ -69,9 +82,10 @@ git worktree add --detach ../adl-6c1b0cb 6c1b0cbb4b164afc6f81a87467600b99122daee
 python3 -B scripts/verify_live_evidence.py DIRECTORY --checkout ../adl-b1441f1 --checkout ../adl-6c1b0cb
 ```
 
-For each run the script compares the SHA-256 with `live/digests.json`, runs `verify_bundle` of the commit that made the bundle, and looks for refunds
-that were paid twice, which the three original conditions do not check themselves. Exit code 0 means that all eleven
-passed, 1 that something differed, and 3 that a bundle was missing or no checkout was at its commit. Without
+For each run the script compares the SHA-256 with `live/digests.json` and the two files beside the bundle with the bundle, runs
+`verify_bundle` of the commit that made it, and looks for refunds that were paid twice, which the three original
+conditions do not check themselves. Exit code 0 means that all runs it was asked about passed, 1 that something differed, and 3 that
+a bundle or the code of its commit was missing. With a directory and without
 `--checkout` it uses this repository, which is newer than both commits, and prints the commits to check out.
 
 ## Layout
@@ -79,7 +93,7 @@ passed, 1 that something differed, and 3 that a bundle was missing or no checkou
 ```
 evidence/live/digests.json           SHA-256 of every bundle, from the job logs
 evidence/live/<run-id>/
-    PROVENANCE.md                    written by hand, see below
+    PROVENANCE.md                    written when the files were added, see below
     evaluation-bundle.tar.gz         the bundle, exactly as the run produced it
     PROVENANCE.json, evaluation.md   the other files of the artifact, unchanged
 ```
@@ -96,7 +110,8 @@ not an edit.
 | Commit the run used | full 40-character hash |
 | Model id requested, and the one the endpoint returned | |
 | Date and time of the run, UTC | |
-| SHA-256 of the artifact as downloaded from Actions | |
+| SHA-256 of the bundle, and of the artifact zip if it was recorded | |
+| Conditions, repetitions and estimated cost | |
 | Command that verifies the bundle, and its result when it was added | |
 
 ## What must never be committed
