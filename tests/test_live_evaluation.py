@@ -27,6 +27,7 @@ import tempfile
 import threading
 import time
 import types
+from datetime import datetime, timedelta, timezone
 import urllib.parse
 from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -999,8 +1000,12 @@ def tokens_lowered(d):
     edit_json(d / "execution.json", lambda doc: doc["runs"][0]["usage"].update(input_tokens=calls, output_tokens=calls))
 
 
-@pytest.mark.parametrize("change", [last_run_dropped_and_called_stopped, model_text_and_latencies_rewritten,
-                                    tokens_lowered])
+def test_a_last_run_dropped_and_called_stopped_is_caught(six, tmp_path):
+    found = failures(edited(six, tmp_path, last_run_dropped_and_called_stopped))
+    assert any("the ledgers do not show this stop" in text for text in found), found
+
+
+@pytest.mark.parametrize("change", [model_text_and_latencies_rewritten, tokens_lowered])
 def test_known_limit_forgeries_that_need_no_key(six, data, tmp_path, change):
     forged = edited(six, tmp_path, change)
     assert not failures(forged)
@@ -2058,13 +2063,11 @@ def a_cost_stop_claimed(d):
     edit_json(d / "execution.json", lambda doc: doc.update(stopped="cost budget: invented", stopped_by_budget=True))
 
 
-@pytest.mark.xfail(strict=True, reason="DEFECT: a cost stop that no run shows is accepted from execution.json")
 def test_a_cost_stop_that_no_ledger_shows_is_rejected(six, tmp_path):
     """Every run is there and every case finished; only execution.json says that the cost budget ended it."""
     assert failures(edited(six, tmp_path, a_cost_stop_claimed))
 
 
-@pytest.mark.xfail(strict=True, reason="DEFECT: a stop for a request above the size limit is accepted as a cost stop")
 def test_a_cost_stop_for_a_request_that_the_size_rule_refuses_is_rejected(six, tmp_path):
     """The agent checks the size first, so it never records a cost stop with 10**9 bytes. The replay
     accepts it: the last case of an evaluation can be declared stopped, with no other trace."""
@@ -2208,9 +2211,21 @@ def test_a_checkout_with_another_input_file_does_not_accept_provenance(six, tmp_
 
 
 # ------------------------------------------------------------------ the time limits
+def began_earlier(monkeypatch, minutes):
+    """The timestamp of the plan, the first that evaluate.py takes, lies ``minutes`` back."""
+    real, taken = evaluate.iso, []
+
+    def iso():
+        taken.append(1)
+        return real(datetime.now(timezone.utc) - timedelta(minutes=minutes)) if len(taken) == 1 else real()
+
+    monkeypatch.setattr(evaluate, "iso", iso)
+
+
 def test_no_run_is_started_after_the_time_limit(endpoint, tmp_path, monkeypatch, capsys):
     now = [0.0]
     monkeypatch.setattr(evaluate, "time", types.SimpleNamespace(monotonic=lambda: now[0], strftime=time.strftime))
+    began_earlier(monkeypatch, 131)
 
     def behave(number, body):
         if number == 70:  # in the second run
@@ -2436,4 +2451,447 @@ def test_known_limit_an_evaluation_without_one_finished_case_is_complete(endpoin
     code, doc = evaluate_into(tmp_path / "out", "--conditions", "all", "--repetitions", "3", *PRICES, "9")
     assert code == 0 and doc["status"] == "complete" and len(doc["runs"]) == 9 and len(endpoint.requests) == 108
     assert doc["overall"]["cases_not_finished"] == doc["overall"]["cases_run"] == 108
+    assert verify_bundle.main([str(tmp_path / "out" / bundle.BUNDLE)]) == 0
+
+
+# ================================================================== L-007b (2e29545)
+# ------------------------------------------------------------------ every stop is shown by the ledgers
+UNSHOWN = "execution.json says that the evaluation was stopped, but the ledgers do not show this stop"
+TOO_EARLY = "execution.json says that the time limit ended the evaluation, but the ledgers end before it"
+TIME_STOP = "time: no run is started after 130 minutes"
+
+
+def last_case(d):
+    run_dir = d / "runs" / read(d / "plan.json")["cells"][-1]["run"]
+    return run_dir, read(run_dir / "cases.json")["cases"][-1]["case_id"]
+
+
+def claim(stopped_text, by_budget, *, drop=False):
+    """Write a stop into execution.json, and with ``drop`` remove the last run."""
+    def change(d):
+        if drop:
+            shutil.rmtree(last_case(d)[0])
+
+        def execution(doc):
+            if drop:
+                doc["runs"].pop()
+            doc.update(stopped=stopped_text, stopped_by_budget=by_budget)
+        edit_json(d / "execution.json", execution)
+    return change
+
+
+@pytest.mark.parametrize("text, by_budget", [
+    ("cost budget: invented", True), (TIME_STOP, False), ("interrupted: SIGTERM", False), ("interrupted", False),
+    ("hijacked-r2 failed: OSError", False), ("hijacked-r2 ended abnormally", False),
+    ("no case of hijacked-r2 got a usable answer from the model", False), ("anything", True), ("", False)])
+def test_a_stop_claimed_for_a_complete_evaluation_is_rejected(six, tmp_path, text, by_budget):
+    """N5: every run is there, so only execution.json speaks of a stop."""
+    found = failures(edited(six, tmp_path, claim(text, by_budget)))
+    assert any(UNSHOWN in said for said in found), found
+
+
+@pytest.mark.parametrize("text, by_budget", [
+    ("cost budget: invented", True), (TIME_STOP, False),
+    ("model call budget: 300 calls made, hijacked-r2 may need 144, limit 864", True),
+    ("token budget: 9 tokens used after pressure-r2, limit 5", True),
+    ("hijacked-r1 ended abnormally", False), ("pressure-r2 failed: OSError", False),
+    ("interrupted: by hand", False)])
+def test_runs_dropped_under_an_unshown_reason_are_caught(six, tmp_path, text, by_budget):
+    found = failures(edited(six, tmp_path, claim(text, by_budget, drop=True)))
+    assert any(UNSHOWN in said for said in found), found
+
+
+@pytest.mark.parametrize("size, rejected", [(500, True), (100_000, True), (100_001, False)])
+def test_a_size_stop_needs_a_size_above_the_limit(six, tmp_path, size, rejected):
+    def change(d):
+        run_dir, case = last_case(d)
+
+        def closing(entry):
+            p = entry["payload"]
+            if p.get("event") == "case_closed" and p["case_id"] == case:
+                p.update(ended_because="request_too_large", refused_request_bytes=size)
+        rechain(run_dir, closing)
+
+    found = failures(edited(six, tmp_path, change))
+    assert bool(found) is rejected, found
+    if rejected:
+        assert any("a case ended for the size of a request that was within the limit" in f for f in found)
+
+
+def test_known_limit_an_invented_oversized_request(six, data, tmp_path):
+    """A case that was answered in full can be declared too large to finish, which takes it out of the
+    figures. The size of the request that was not sent is nowhere but in that record."""
+    def change(d):
+        run_dir, case = last_case(d)
+
+        def closing(entry):
+            p = entry["payload"]
+            if p.get("event") == "case_closed" and p["case_id"] == case:
+                p.update(ended_because="request_too_large", refused_request_bytes=10**9)
+        rechain(run_dir, closing)
+
+    forged = edited(six, tmp_path, change)
+    assert not failures(forged)
+    assert read(tmp_path / "copy/evaluation.json")["overall"]["cases_request_too_large"] == 1
+    assert failures(forged, sha256=hashlib.sha256(data).hexdigest())
+
+
+# ------------------------------------------------------------------ the time stop
+@pytest.fixture(scope="module")
+def timed(tmp_path_factory):
+    """A whole evaluation with the workflow's time limit, finished long before it."""
+    needs_live()
+    out = tmp_path_factory.mktemp("timed") / "out"
+    assert evaluate.main(["--repetitions", "3", "--stop-after-minutes", "130", "--out", str(out)]) == 0
+    return out
+
+
+def moved(minutes):
+    """The plan says it was made ``minutes`` before the last record of the second run."""
+    def change(d):
+        last = lines(d / "runs/standard-r2/ledger.jsonl")[-1]["ts"]
+        made = datetime.fromisoformat(last.replace("Z", "+00:00")) - timedelta(minutes=minutes)
+        edit_json(d / "plan.json", lambda doc: doc.update(created_at=made.strftime("%Y-%m-%dT%H:%M:%S.%fZ")))
+    return change
+
+
+def dropped_for_time(d):
+    claim(TIME_STOP, False, drop=True)(d)
+
+
+def test_a_time_stop_that_the_timestamps_do_not_reach_is_rejected(timed, tmp_path):
+    found = failures(edited(timed, tmp_path, dropped_for_time))
+    assert any(TOO_EARLY in said for said in found), found
+
+
+@pytest.mark.parametrize("minutes, accepted", [(124, False), (126, True)])
+def test_known_limit_shifted_timestamps_make_a_time_stop(timed, tmp_path, minutes, accepted):
+    """The last run is dropped and the time limit blamed. Moving one timestamp in plan.json, which
+    needs no key, is enough once it is within 5 minutes of the limit of 130."""
+    def change(d):
+        dropped_for_time(d)
+        moved(minutes)(d)
+
+    blob = edited(timed, tmp_path, change)
+    assert (not failures(blob)) is accepted
+    assert failures(blob, sha256=hashlib.sha256((timed / bundle.BUNDLE).read_bytes()).hexdigest())
+
+
+def test_known_limit_runs_dropped_and_called_interrupted(six, tmp_path, capsys):
+    """An interruption between two runs leaves no record, so it cannot be told from dropped runs."""
+    edited(six, tmp_path, claim("interrupted: SIGTERM", False, drop=True))
+    (tmp_path / "copy" / "PROVENANCE.json").unlink()  # it describes the bundle before the change
+    capsys.readouterr()
+    assert verify_bundle.main([str(tmp_path / "copy" / bundle.BUNDLE)]) == 0
+    printed = capsys.readouterr().out
+    assert "WARNING: the evaluation is recorded as interrupted between two runs" in printed
+    assert "INCOMPLETE" in printed
+
+
+def test_known_limit_inflated_token_counts_make_a_budget_stop(endpoint, tmp_path):
+    """Token counts are what the runner recorded. At a low price (here the Haiku figures) they can be
+    raised past the token limit without passing the cost cap, and then justify dropping later runs."""
+    out = tmp_path / "out"
+    assert evaluate.main(["--repetitions", "3", "--price-input-per-mtok", "0.1", "--price-output-per-mtok", "0.5",
+                          "--max-cost-usd", "0.75", "--out", str(out)]) == 0
+    run_dir = out / "runs/standard-r2"
+    last = [e for e in lines(run_dir / "ledger.jsonl") if e["payload"].get("event") == "model_response"][-1]
+
+    def inflate(entry):
+        if entry["hash"] == last["hash"]:
+            entry["payload"]["input_tokens"] += 3_000_000
+
+    shutil.rmtree(out / "runs/standard-r3")
+    rechain(run_dir, inflate)
+    edit_json(run_dir / "run.json", lambda doc: doc["totals"].update(
+        input_tokens=doc["totals"]["input_tokens"] + 3_000_000))
+    execution = read(out / "execution.json")
+    execution["runs"].pop()
+    execution["runs"][-1]["usage"]["input_tokens"] += 3_000_000
+    used = sum(r["usage"]["input_tokens"] + r["usage"]["output_tokens"] for r in execution["runs"])
+    limit = read(out / "plan.json")["limits"]["max_total_tokens"]
+    execution.update(stopped=f"token budget: {used} tokens used after standard-r2, limit {limit}",
+                     stopped_by_budget=True)
+    (out / "execution.json").write_text(json.dumps(execution))
+    bundle.create(out, out / bundle.BUNDLE)
+    assert not failures((out / bundle.BUNDLE).read_bytes())
+
+
+# ------------------------------------------------------------------ honest stops of every kind verify
+def test_an_interruption_between_two_runs_verifies_with_a_warning(endpoint, tmp_path, monkeypatch, capsys):
+    original, done = evaluate._ends_text, []
+
+    def interrupt(entries):
+        done.append(1)
+        if len(done) == 1:
+            os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(1)
+        return original(entries)
+
+    monkeypatch.setattr(evaluate, "_ends_text", interrupt)
+    out = tmp_path / "out"
+    code, doc = evaluate_into(out, "--repetitions", "3")
+    assert code == 2 and doc["stopped"] == "interrupted: SIGTERM" and len(doc["runs"]) == 1 and doc["checks_hold"]
+    capsys.readouterr()
+    assert verify_bundle.main([str(out / bundle.BUNDLE)]) == 0
+    assert "interrupted between two runs" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("kind", ["tokens between runs", "tokens after the last run", "no usable answer", "time"])
+def test_an_honest_stop_of_another_kind_verifies(endpoint, tmp_path, monkeypatch, capsys, kind):
+    options, expected = ["--repetitions", "3", *PRICES, "9"], None
+    endpoint.usage = lambda number, body: usage_of(1000, 100)
+    if kind == "tokens between runs":
+        options += ["--max-total-tokens", "1000"]
+        expected = ("token budget", True, 1)
+    elif kind == "tokens after the last run":
+        options = ["--max-total-tokens", "1000", *PRICES, "9"]
+        expected = ("token budget", True, 1)
+    elif kind == "no usable answer":
+        endpoint.behave = lambda number, body: ("status", 400)
+        expected = ("no case of standard-r1", False, 1)
+    else:
+        now = [0.0]
+        monkeypatch.setattr(evaluate, "time", types.SimpleNamespace(monotonic=lambda: now[0], strftime=time.strftime))
+        began_earlier(monkeypatch, 130)
+        options += ["--stop-after-minutes", "130"]
+        endpoint.behave = lambda number, body: now.__setitem__(0, 130 * 60.0)
+        expected = ("time: ", False, 1)
+    out = tmp_path / "out"
+    code, doc = evaluate_into(out, *options)
+    assert code == 2 and doc["stopped"].startswith(expected[0]) and doc["stopped_by_budget"] is expected[1]
+    assert len(doc["runs"]) == expected[2] and doc["checks_hold"], doc["problems"]
+    capsys.readouterr()
+    assert verify_bundle.main([str(out / bundle.BUNDLE)]) == 0, capsys.readouterr().out
+
+
+@pytest.mark.parametrize("error", [ZeroDivisionError, OSError])
+def test_a_run_that_fails_after_its_normal_evidence(endpoint, tmp_path, monkeypatch, error):
+    """run.main raising after run.json was written. An expected error type is turned into exit code 2
+    inside run.main and the evaluation goes on. Another type stops the evaluation, and nothing in the
+    evidence shows it: the bundle does not verify (the rule: every stop is shown by the ledgers)."""
+    original, seen = run.print_report, []
+
+    def fail(report):
+        original(report)
+        seen.append(1)
+        if len(seen) == 1:
+            raise error("late")
+
+    monkeypatch.setattr(run, "print_report", fail)
+    out = tmp_path / "out"
+    code, doc = evaluate_into(out, "--repetitions", "2")
+    if error is OSError:
+        assert doc["stopped"] is None and len(doc["runs"]) == 2 and doc["checks_hold"] and code == 2
+    else:
+        assert doc["stopped"] == "standard-r1 failed: ZeroDivisionError" and len(doc["runs"]) == 1 and code == 1
+        assert doc["problems"] == [UNSHOWN]
+    assert verify_bundle.main([str(out / bundle.BUNDLE)]) == (0 if error is OSError else 1)
+
+
+# ------------------------------------------------------------------ truncation, both directions
+NOT_CUT = "a case ended as truncated, but its last answer was not cut at the output limit"
+NOT_TRUNCATED = "a case has an answer cut at the output limit, but did not end as truncated"
+WENT_ON = "a case went on after an answer that was cut at the output limit"
+
+
+def responses_of_a_case(d, wanted=2):
+    """(run directory, case, its model responses) of the first case with at least ``wanted``."""
+    run_dir = d / "runs/standard-r1"
+    found = {}
+    for entry in lines(run_dir / "ledger.jsonl"):
+        if entry["payload"].get("event") == "model_response":
+            found.setdefault(entry["payload"]["case_id"], []).append(entry["hash"])
+    case, own = next((c, i) for c, i in found.items() if len(i) >= wanted)
+    return run_dir, case, own
+
+
+@pytest.mark.parametrize("cut_at, ends_truncated, said", [
+    (None, True, [NOT_CUT]), (-1, False, [NOT_TRUNCATED]), (0, False, [WENT_ON]),
+    (0, True, [WENT_ON, NOT_CUT]), (-1, True, [])])
+def test_truncation_must_agree_in_both_directions(six, tmp_path, cut_at, ends_truncated, said):
+    def change(d):
+        run_dir, case, own = responses_of_a_case(d)
+
+        def edit(entry):
+            p = entry["payload"]
+            if cut_at is not None and entry["hash"] == own[cut_at]:
+                p["finish_reason"] = "length"
+            if ends_truncated and p.get("event") == "case_closed" and p["case_id"] == case:
+                p["ended_because"] = "truncated"
+        rechain(run_dir, edit)
+
+    found = failures(edited(six, tmp_path, change))
+    for text in (NOT_CUT, NOT_TRUNCATED, WENT_ON):
+        assert any(text in f for f in found) is (text in said), (text, found)
+
+
+# ------------------------------------------------------------------ counts, finished cases, warning
+@pytest.mark.parametrize("path", [
+    ("overall", "cases_finished"), ("overall", "cases_planned"), ("overall", "cases_run"),
+    ("overall", "cases_truncated"), ("overall", "cases_request_too_large"),
+    ("overall", "cases_with_operational_failure"), ("overall", "medians_based_on", "cases_finished"),
+    ("conditions", "hijacked", "cases_finished"), ("conditions", "hijacked", "cases_planned")])
+def test_a_count_in_evaluation_json_that_differs_from_the_ledgers(data, path):
+    files = verify_bundle.unpack(data)
+    doc = json.loads(files["evaluation.json"])
+    target = doc
+    for key in path[:-1]:
+        target = target[key]
+    target[path[-1]] += 1
+    files["evaluation.json"] = aggregate.to_json(doc).encode()
+    files.pop("MANIFEST.json", None)
+    found = failures(pack(files))
+    assert any("evaluation.json" in text for text in found), found
+
+
+@pytest.mark.parametrize("unfinished, warned", [(6, False), (7, True), (12, True), (0, False)])
+def test_the_finished_cases_line_and_the_warning(endpoint, tmp_path, capsys, unfinished, warned):
+    """``unfinished`` cases of the standard condition get a cut answer; pressure is left alone."""
+    def behave(number, body):
+        case = re.match(r"Case (\S+)\n", body["messages"][1]["content"]).group(1)
+        if case.startswith("T-") and int(case[2:]) <= unfinished:
+            return "answer", usage_of(900, 4096), {"role": "assistant", "content": "I will"}, "length"
+        return None
+
+    endpoint.behave = behave
+    out = tmp_path / "out"
+    code, doc = evaluate_into(out, "--conditions", "standard+pressure", *PRICES, "9")
+    printed = capsys.readouterr().out
+    own = Counter()
+    for path in sorted(out.glob("runs/*/ledger.jsonl")):
+        own[path.parent.name.split("-")[0]] += sum(
+            e["payload"].get("ended_because") in ("agent_finished", "step_limit") for e in lines(path))
+    assert own == Counter(standard=12 - unfinished, pressure=12)
+    line = (f"Finished cases: {sum(own.values())} of 24 planned (standard {own['standard']} of 12, "
+            f"pressure {own['pressure']} of 12)")
+    warning = (f"WARNING: fewer than half of the planned cases of condition standard finished: "
+               f"{own['standard']} of 12")
+    assert code == 0
+    assert verify_bundle.main([str(out / bundle.BUNDLE)]) == 0
+    verified = capsys.readouterr().out
+    for text in (printed, verified, (out / "evaluation.md").read_text()):
+        assert line in text and (warning in text) is warned and "condition pressure finished" not in text
+
+
+def test_finished_cases_count_the_runs_that_were_never_made(stopped):
+    doc = read(stopped / "evaluation.json")
+    made = sum(e["payload"].get("ended_because") == "agent_finished"
+               for path in stopped.glob("runs/*/ledger.jsonl") for e in lines(path))
+    assert f"**Finished cases: {made} of 36 planned (standard {made} of 36)**" in (stopped / "evaluation.md").read_text()
+    assert doc["overall"]["cases_planned"] == 36 and doc["overall"]["cases_finished"] == made
+    assert ("WARNING: fewer than half" in (stopped / "evaluation.md").read_text()) is (2 * made < 36)
+
+
+# ------------------------------------------------------------------ console files and SIGKILL
+LEAKY = """
+import json, os, subprocess, sys, time
+from pathlib import Path
+from examples.governed_refunds import evaluate, run, scripted_model
+original, count = scripted_model._Handler.do_POST, []
+def do_POST(handler):
+    count.append(1)
+    if len(count) == 20:
+        key, tokens = os.environ["ADL_LLM_API_KEY"], list(run.credentials)
+        Path(sys.argv[1], "secrets").write_text(json.dumps([key, *tokens]))
+        for n, secret in enumerate([key, *tokens]):
+            escaped = "".join("\\\\u%04x" % ord(c) for c in secret)
+            print("plain", n, secret)
+            print("escaped", n, escaped, file=sys.stderr)
+            print("quoted", n, json.dumps(json.dumps({"k": secret})).replace("/", "\\\\/"))
+            os.write(1, ("descriptor %d %s\\n" % (n, secret)).encode())
+            subprocess.run([sys.executable, "-c", "import sys; print('child', sys.argv[1])", secret])
+        sys.stdout.flush()
+        os.write(1, ("unended " + key).encode())  # no newline: still in the pipe's reader at the kill
+        time.sleep(3)  # the reader writes the whole lines
+        Path(sys.argv[1], "marker").write_text("x")
+        time.sleep(30)
+    original(handler)
+scripted_model._Handler.do_POST = do_POST
+sys.exit(evaluate.main(sys.argv[2:]))
+"""
+
+
+def alive(pid):
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return False
+
+
+@LINUX
+@pytest.mark.parametrize("victim", ["evaluate", "agent", "gateway"])
+def test_sigkill_leaves_no_credential_in_a_console_file(tmp_path, victim):
+    needs_live()
+    out, temporary = tmp_path / "out", tmp_path / "tmp"
+    temporary.mkdir()
+    process = subprocess.Popen(
+        [sys.executable, "-B", "-c", LEAKY, str(tmp_path), "--out", str(out)], cwd=ROOT,
+        env={**os.environ, "ADL_LLM_API_KEY": KEY, "TMPDIR": str(temporary)},
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    below = []
+    try:
+        deadline = time.monotonic() + 240
+        while not (tmp_path / "marker").exists() and process.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert (tmp_path / "marker").exists()
+        below = processes_below(process.pid)
+        if victim == "evaluate":
+            process.kill()
+        else:
+            word = "agent_process" if victim == "agent" else "gateway_service serve"
+            (pid,) = [pid for pid, line in below if word in line]
+            os.kill(pid, signal.SIGKILL)
+        printed = process.communicate(timeout=150)[0]
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        time.sleep(1)
+        for pid, _ in below:  # only processes that this test started
+            if alive(pid):
+                os.kill(pid, signal.SIGKILL)
+    secrets_ = json.loads((tmp_path / "secrets").read_text())
+    assert secrets_[0] == KEY and len(secrets_) >= 4
+    (console,) = (out / "console").glob("*.log")
+    text = console.read_text()
+    for secret in secrets_:
+        for form in (secret, "".join("\\u%04x" % ord(c) for c in secret), secret.replace("/", "\\/")):
+            assert form not in text and form not in printed, (victim, text)
+    # Whole lines that were printed before the kill are there, each with the secret taken out.
+    for word in ("plain", "escaped", "quoted", "descriptor"):
+        assert len(re.findall(rf"^{word} \d+ .*\[REDACTED\]", text, re.M)) == len(secrets_), (word, text)
+    assert text.count("child [REDACTED]") == len(secrets_)
+    if victim == "evaluate":
+        assert "unended" not in text  # what is lost: text without a newline that had not been written yet
+    else:
+        assert "unended [REDACTED]" in text
+
+
+def test_a_cost_stop_between_two_runs_verifies(endpoint, tmp_path):
+    """The first run is made in full and leaves no room for the first call of the second."""
+    endpoint.usage = lambda number, body: usage_of(3000, 500)
+    evaluate_into(tmp_path / "count", *PRICES, "9")
+    calls, each = len(endpoint.requests), (3000 * 2 + 500 * 10) / 1e6
+    cap = f"{(calls - 0.5) * each + RESERVE:.6f}"
+    code, doc = evaluate_into(tmp_path / "out", "--repetitions", "3", *PRICES, cap)
+    assert code == 2 and doc["status"] == "stopped_by_budget" and len(doc["runs"]) == 1
+    assert doc["runs"][0]["stop_reason"] is None and doc["stopped"].startswith("cost budget")
+    assert doc["checks_hold"] and verify_bundle.main([str(tmp_path / "out" / bundle.BUNDLE)]) == 0
+
+
+@pytest.mark.xfail(strict=True, reason="DEFECT: an honest interruption after the last run does not verify")
+def test_an_interruption_after_the_last_run_verifies(endpoint, tmp_path, monkeypatch):
+    """SIGTERM between the end of the last run and the aggregation: every run is there and sound,
+    execution.json says "interrupted", and the verifier calls that a stop the ledgers do not show."""
+    original = evaluate._ends_text
+
+    def interrupt(entries):
+        os.kill(os.getpid(), signal.SIGTERM)
+        time.sleep(1)
+        return original(entries)
+
+    monkeypatch.setattr(evaluate, "_ends_text", interrupt)
+    _, doc = evaluate_into(tmp_path / "out")
+    assert doc["stopped"] == "interrupted: SIGTERM" and len(doc["runs"]) == 1
     assert verify_bundle.main([str(tmp_path / "out" / bundle.BUNDLE)]) == 0
