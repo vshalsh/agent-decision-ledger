@@ -522,8 +522,7 @@ python3 scripts/reproduce.py --tier core      # without; needs only pytest
 ```
 
 It exits 0 only if every step ran in full on a clean tree and nothing differed; the other codes are
-explained [there](REPRODUCING.md#what-reproduced-means-and-does-not-mean). At present the tiers with the governed-refunds
-matrix exit 1 because of one [known difference](REPRODUCING.md#known-difference).
+explained [there](REPRODUCING.md#what-reproduced-means-and-does-not-mean).
 
 ## Development
 

@@ -92,15 +92,6 @@ review the difference like code: a test that disappears from these files is no l
 writes nothing if a test fails. Files named `tests/test_governed_*.py` and `tests/test_live_evaluation*.py` go into
 `governed_tests.json`, all others into `tests.json`. After a merge conflict take either side, then run it.
 
-### Known difference
-
-`bench/governed/results/scripted_matrix.json` was generated at commit `900619a`. The later
-commit `b96b27c` stopped sending a sampling temperature and made `run.json` say so. On the
-current code `runs[*].model.temperature` is therefore `null` in all eight runs, where the
-committed file has `0`. Nothing else that is compared differs. The committed file has been left
-as it is, so the tiers `governed` and `all` report `NOT REPRODUCED` and
-**exit 1** until it is regenerated.
-
 ## Claims
 
 Runtimes are from one run on a virtual machine with 2 shared CPUs. "Fixed" means the value must

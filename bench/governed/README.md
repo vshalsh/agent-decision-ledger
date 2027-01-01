@@ -5,16 +5,21 @@ that answers like a chat model. All timings are labelled SCRIPTED MODEL.
 
 ## Rerun
 
-Linux, Python 3.11 or later, root (for the separate-users run), from a clean checkout:
+`scripts/reproduce.py` makes the runs again and compares them with the committed result, which it never
+overwrites ([REPRODUCING.md](../../REPRODUCING.md)). To make them by hand: Linux, Python 3.11 or later, root (for
+the separate-users run), from a clean checkout, with the virtual environment of REPRODUCING.md, "One command":
 
 ```sh
-pip install -e '.[live]'
-sudo env "PATH=$PATH" python -B bench/governed/scripted_matrix.py
+sudo .venv/bin/python -B bench/governed/scripted_matrix.py -o runs/scripted_matrix.json
 ```
 
-This overwrites the committed result; `-o FILE` writes elsewhere, and `scripts/reproduce.py`
-compares a new run with it ([REPRODUCING.md](../../REPRODUCING.md)). The committed file is from
-commit `900619a`. Since `b96b27c` a run records `model.temperature` as `null` instead of `0`.
+Without `-o` the script overwrites the committed result when all runs have been made. To replace that result, copy the
+new file over it, only after the command exited 0 and the difference was reviewed.
+
+The committed file was generated at commit `1d5e335`. It replaces one from `900619a`, and only this
+rerun changed it; nothing was edited by hand. Of the compared values, three per run differ from the earlier file, and no count does:
+`model.temperature` is `null` instead of `0`, because no sampling temperature is sent since `b96b27c`, and
+`model.endpoint_host` and `model.endpoint_is_loopback` are new, because a run records its endpoint since ticket L-007.
 
 The result is `results/scripted_matrix.json`: for each of the seven scripts, and `default`
 with `--separate-users`, the exit code, the verification and reconcile counts, the refunds
