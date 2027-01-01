@@ -473,6 +473,11 @@ def pytest(ctx: Context, step: dict, name: str, *args: str) -> dict[str, str]:
         if ctx.user is not None:
             os.chown(temporary, ctx.user, ctx.user)
             env["HOME"] = temporary
+            # Two tests clone this checkout, which Git refuses for one of another user. Whoever has a
+            # checkout of their own has no such problem, so this throwaway home trusts this one only.
+            trusted = [str(ROOT), *filter(None, [git("rev-parse", "--absolute-git-dir")])]
+            Path(temporary, ".gitconfig").write_text(
+                "[safe]\n" + "".join(f"\tdirectory = {json.dumps(path)}\n" for path in trusted), encoding="utf-8")
         _, log = ctx.run(step, name, "-m", "pytest", "-v", "-rs", "-p", "no:cacheprovider", *args,
                          timeout=7200, COLUMNS="200", PYTEST_DEBUG_TEMPROOT=temporary, **env)
     found = outcomes(log)

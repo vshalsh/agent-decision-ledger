@@ -98,7 +98,8 @@ claim holds beyond its "Does not show" column, or that a live language model run
 
 `bench/expected/tests.json` and `governed_tests.json` hold test id and outcome for four
 situations: as root or as an ordinary user, with or without the `live` extra. They hold for Linux with Git
-and `openssl` installed; elsewhere tests may skip, and the run then reports a mismatch. To write both files again
+and `openssl` installed; elsewhere tests may skip, and the run then reports a mismatch. Run from a checkout of your
+own (directly or with `sudo`): two tests clone it, and Git refuses to clone one that belongs to another user. To write both files again
 (Linux, root, `live` extra; about 60 min):
 
 ```sh
