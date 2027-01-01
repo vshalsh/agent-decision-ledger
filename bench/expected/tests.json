@@ -282,6 +282,7 @@
   "tests/test_reproduce.py::test_the_scripted_redteam_evaluation_is_compared[<lambda>-mismatch0]": "PASSED",
   "tests/test_reproduce.py::test_the_scripted_redteam_evaluation_is_compared[<lambda>-mismatch1]": "PASSED",
   "tests/test_reproduce.py::test_the_scripted_redteam_evaluation_is_compared[<lambda>-mismatch2]": "PASSED",
+  "tests/test_reproduce.py::test_the_steps_run_without_the_variables_of_a_workflow": "PASSED",
   "tests/test_reproduce.py::test_the_wrapper_does_not_write_into_the_tracked_checkout": "PASSED",
   "tests/test_reproduce.py::test_the_wrapper_passes_a_stated_commit_on_in_an_archive": "PASSED",
   "tests/test_reproduce.py::test_the_wrapper_refuses_a_stated_commit_that_is_no_hash": "PASSED",
