@@ -6,8 +6,10 @@ that returns a prepared output. The strict xfail tests are open defects: each on
 """
 
 import copy
+import datetime
 import importlib.util
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -154,6 +156,29 @@ def test_a_custody_test_that_changes_outcome_is_caught(tmp_path, edit):
 
 # -- metadata --------------------------------------------------------------------------
 
+def badly_formed_release_fields(cff):
+    """``doi`` and ``date-released`` are optional (docs/RELEASE.md adds them after the tag), and
+    when present must be a Zenodo DOI and an ISO date: no placeholder, nothing empty."""
+    bad = []
+    for name, value in re.findall(r"^(doi|date-released):[ \t]*(.*?)[ \t]*$", cff, re.M):
+        value = value[1:-1] if len(value) > 1 and value[0] == value[-1] and value[0] in "\"'" else value
+        if name == "doi":
+            good = re.fullmatch(r"10\.5281/zenodo\.[1-9][0-9]*", value) is not None
+        else:
+            good = re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value) is not None and _is_date(value)
+        if not good:
+            bad.append(name)
+    return bad
+
+
+def _is_date(value):
+    try:
+        datetime.date.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
+
+
 def test_release_metadata_agrees():
     cff = (ROOT / "CITATION.cff").read_text(encoding="utf-8")
     zenodo = json.loads((ROOT / ".zenodo.json").read_text(encoding="utf-8"))
@@ -168,10 +193,31 @@ def test_release_metadata_agrees():
     for digit in digits[:-1]:  # ISO 7064 MOD 11-2
         total = (total + int(digit)) * 2
     assert digits[-1] == "0123456789X"[(12 - total % 11) % 11]
-    assert not re.search(r"^(doi|date-released|\s+affiliation):", cff, re.M)
+    assert not re.search(r"^\s+affiliation:", cff, re.M)
+    assert badly_formed_release_fields(cff) == []
 
 
-# -- open defects ----------------------------------------------------------------------
+@pytest.mark.parametrize("line, good", [
+    ("doi: 10.5281/zenodo.1234567", True),
+    ('doi: "10.5281/zenodo.1234567"', True),
+    ("date-released: 2027-01-31", True),
+    ("date-released: '2027-01-31'", True),
+    ("# doi: (the DOI that Zenodo assigns)", True),
+    ("doi:", False),
+    ("doi: TODO", False),
+    ("doi: 10.5281/zenodo.XXXXXXX", False),
+    ("doi: 10.5281/zenodo.0000000", False),
+    ("doi: (the DOI that Zenodo assigns)", False),
+    ("doi: https://doi.org/10.5281/zenodo.1234567", False),
+    ("date-released: YYYY-MM-DD", False),
+    ("date-released: 2027-02-30", False),
+    ("date-released: 31-01-2027", False),
+])
+def test_a_doi_and_release_date_must_be_well_formed(line, good):
+    assert (badly_formed_release_fields(f"title: x\n{line}\n") == []) is good
+
+
+# -- open defects, and the retest of 598e58a ---------------------------------------------
 
 def defect(reason):
     return pytest.mark.xfail(strict=True, reason=reason)
@@ -264,3 +310,129 @@ def test_an_export_inside_another_repository_has_no_commit(tmp_path, monkeypatch
     monkeypatch.setattr(reproduce, "ROOT", tmp_path / "export")
     monkeypatch.delenv("ADL_SOURCE_COMMIT", raising=False)
     assert reproduce.source()["commit"] is None
+
+
+# -- retest of 598e58a: expected outcomes ------------------------------------------------
+
+def _fake_test_step(outcomes):
+    def run(ctx, step):
+        step.update(summary_line="", skipped_tests=[])
+        reproduce.check(step, "tests were collected", True)
+        return dict(outcomes)
+    return run
+
+
+@pytest.mark.parametrize("bad", ["FAILED", "ERROR", "XPASS"])
+def test_write_expected_writes_nothing_when_a_test_does_not_pass(tmp_path, monkeypatch, bad):
+    root, out = tmp_path / "root", tmp_path / "out"
+    out.mkdir()
+    monkeypatch.setattr(reproduce, "ROOT", root)
+    monkeypatch.setattr(reproduce, "missing", lambda *names: [])
+    monkeypatch.setattr(reproduce.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(reproduce.os, "geteuid", lambda: 0, raising=False)
+    monkeypatch.setattr(reproduce, "run_tests", _fake_test_step({"tests/a.py::ok": "PASSED"}))
+    monkeypatch.setattr(reproduce, "run_governed_tests", _fake_test_step({"tests/g.py::no": bad}))
+    assert reproduce.write_expected(out) == 1
+    assert not root.exists()
+
+
+def test_a_manifest_that_cannot_expect_a_failure(tmp_path, monkeypatch):
+    manifest = tmp_path / reproduce.EXPECTED / "tests.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(json.dumps({"profiles": ["user+live"], "outcomes": {"tests/a.py::t": "FAILED"}}))
+    monkeypatch.setattr(reproduce, "ROOT", tmp_path)
+    context = reproduce.Context(tmp_path, 50)
+    context.root, context.live = False, True
+    with pytest.raises(reproduce.Failed, match="cannot be expected"):
+        reproduce.compare_outcomes(context, {}, "tests", {"tests/a.py::t": "FAILED"})
+
+
+# -- retest of 598e58a: known limits, pinned so that a change in them is seen ------------
+
+def _repository(tmp_path, monkeypatch):
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    (tree / "evidence.txt").write_text("committed")
+    (tree / ".gitignore").write_text("ignored.txt\n")
+    _git(tree, "init", "-q")
+    _git(tree, "add", ".")
+    _git(tree, "commit", "-q", "-m", "x")
+    monkeypatch.setattr(reproduce, "ROOT", tree)
+    return tree
+
+
+@needs_git
+@pytest.mark.parametrize("flag", ["--assume-unchanged", "--skip-worktree"])
+def test_known_limit_an_edit_hidden_from_git_status_counts_as_clean(tmp_path, monkeypatch, flag):
+    tree = _repository(tmp_path, monkeypatch)
+    _git(tree, "update-index", flag, "evidence.txt")
+    (tree / "evidence.txt").write_text("edited")
+    assert reproduce.source()["working_tree_clean"] is True
+
+
+@needs_git
+def test_known_limit_an_ignored_file_counts_as_clean(tmp_path, monkeypatch):
+    tree = _repository(tmp_path, monkeypatch)
+    (tree / "ignored.txt").write_text("x")
+    assert reproduce.source()["working_tree_clean"] is True
+
+
+@needs_git
+def test_known_limit_a_change_undone_before_the_end_of_the_run_is_not_seen(tmp_path, monkeypatch, capsys):
+    tree = _repository(tmp_path, monkeypatch)
+
+    def edit_and_restore(ctx, step):
+        (tree / "evidence.txt").write_text("edited")
+        (tree / "evidence.txt").write_text("committed")
+
+    assert _run_main(tmp_path, monkeypatch, capsys, edit_and_restore)[0] == 0
+
+
+def test_known_limit_a_stated_commit_is_believed_and_marked(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(reproduce, "ROOT", tmp_path)
+    monkeypatch.setattr(reproduce, "git_root", lambda: None)
+    monkeypatch.setenv("ADL_SOURCE_COMMIT", "b" * 40)
+    code, out = _run_main(tmp_path, monkeypatch, capsys, lambda ctx, step: None)
+    assert code == 0 and f"REPRODUCED at {'b' * 40}, commit not checked" in out
+
+
+def test_known_limit_the_number_of_subtests_is_not_compared():
+    log = "tests/a.py::t PASSED\n== 1 passed, {} subtests passed in 1s ==\n"
+    step_a, step_b = ({} for _ in range(2))
+    for step, count in ((step_a, 3), (step_b, 1)):
+        counted = sum(map(int, reproduce.COUNTED.findall(log.format(count).splitlines()[-1])))
+        step["n"] = (reproduce.outcomes(log.format(count)), counted)
+    assert step_a == step_b
+
+
+# -- retest of 598e58a: open defects -----------------------------------------------------
+
+@defect("an excluded value can be replaced by an empty object or list")
+@pytest.mark.parametrize("empty", [{}, []])
+def test_an_excluded_value_turned_into_a_container_is_noticed(empty):
+    relative = f"{C}/latency.json"
+    document = read(relative)
+    after = changed(document, "environment.cpu", empty)
+    assert reproduce.compare(document, after, reproduce.SPECS[relative])["mismatches"]
+
+
+@defect("a refused start may claim that recovered heads did not match")
+def test_a_refused_start_with_recovered_heads_is_noticed(tmp_path):
+    document = read(f"{C}/kill9.json")
+    document["results"][0].update(restart="refused_incomplete_final_line", exit_code=1,
+                                  recovered_heads_match_ledger=False)
+    document["restart_outcomes"].update(started=49, refused_incomplete_final_line=1)
+    assert step_of(tmp_path, reproduce.kill9, json.dumps(document))["status"] != "matched"
+
+
+@defect("an output path that cannot be created ends in exit 1, which means NOT REPRODUCED")
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+def test_the_wrapper_does_not_exit_1_for_an_unusable_output_path(tmp_path):
+    fake = tmp_path / "docker"
+    fake.write_text("#!/bin/sh\nexit 0\n")
+    fake.chmod(0o755)
+    (tmp_path / "file").write_text("x")
+    done = subprocess.run(["bash", str(ROOT / "scripts" / "reproduce-in-container.sh"), "core",
+                           str(tmp_path / "file" / "out")], capture_output=True, text=True,
+                          env={**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}"})
+    assert done.returncode != 1
