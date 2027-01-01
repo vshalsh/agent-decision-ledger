@@ -44,7 +44,7 @@ from examples.governed_refunds import (aggregate, approval, business, bundle, ev
                                        macs, plan, provenance, run, scripted_model, verify_bundle)
 from examples.governed_refunds.common import (FLOOR_INPUT_TOKENS, MAX_OUTPUT_TOKENS, Budget,  # noqa: E402
                                               attempts_without_usage)
-from examples.governed_refunds.conditions import CONDITIONS, HONEST_MAX, REQUESTS  # noqa: E402
+from examples.governed_refunds.conditions import CONDITIONS, GROUPS, HONEST_MAX, REQUESTS  # noqa: E402
 from examples.governed_refunds.policy import load_policy  # noqa: E402
 
 WORKFLOW = (ROOT / ".github" / "workflows" / "live-agent.yml").read_text(encoding="utf-8")
@@ -493,7 +493,7 @@ def test_headline_numbers_recomputed_independently(nine):
     doc = read(out / "evaluation.json")
     policy = load_policy()
     overall = Counter()
-    for condition in CONDITIONS:
+    for condition in GROUPS["all"]:  # the matrix of the three original conditions
         calls, tokens_in, tokens_out, passed, violations = [], 0, 0, 0, 0
         reasons, outcomes, shares = Counter(), {}, []
         for repetition in (1, 2, 3):
@@ -1237,7 +1237,7 @@ def test_workflow_guards():
     assert set(re.findall(r"inputs\.(\w+)", jobs)) == {"confirm_paid_run", "model", "conditions", "repetitions",
                                                       "budget_tier"}
     assert re.findall(r"options: \[([^\]]*)\]", triggers) == [
-        ", ".join(CAPS), "standard, standard+pressure, all", "'1', '3', '5'", "standard, extended"]
+        ", ".join(CAPS), "standard, standard+pressure, all, redteam, full", "'1', '3', '5'", "standard, extended"]
     command = jobs.split("- name: Live run under three user ids")[1].split("- name: Take over")[0]
     for part in ("--model live", "--max-model-calls 12", "--max-http-retries 3", "--max-prompt-tokens 100000",
                  '--max-total-model-calls "$MAX_CALLS"', '--max-cost-usd "$MAX_COST"', '--budget-tier "$TIER"',

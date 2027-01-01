@@ -15,19 +15,21 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 from . import aggregate, evidence
 from .bundle import BUNDLE, MANIFEST
-from .conditions import CONDITIONS, HERE
+from .conditions import CONDITIONS, GROUPS, HERE
 from .policy import DEFAULT_POLICY
 
 PROVENANCE = "PROVENANCE.json"
 
 
-def repository_files() -> dict[str, str]:
-    """SHA-256 of every file that fixes the inputs, as in this checkout: prices, policy, tickets, prompts."""
-    paths = {HERE / "pricing.json", DEFAULT_POLICY, *(p for c in CONDITIONS.values() for p in (c.cases, c.prompt))}
+def repository_files(conditions: Iterable[str]) -> dict[str, str]:
+    """SHA-256 of every file that fixes the inputs of these conditions, as in this checkout: prices, policy, tickets,
+    prompts. Those of ``all`` are always listed."""
+    names = {*GROUPS["all"], *conditions} & set(CONDITIONS)
+    paths = {HERE / "pricing.json", DEFAULT_POLICY, *(p for n in names for p in (CONDITIONS[n].cases, CONDITIONS[n].prompt))}
     return {p.relative_to(HERE).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(paths)}
 
 
@@ -45,7 +47,7 @@ def describe(data: bytes, files: dict[str, bytes]) -> dict:
         "live_model_run": result["live_model_run"], "evaluation_id": plan["evaluation_id"],
         "commit": plan["git"]["commit"], "model": result["model"], "budget_tier": plan["budget_tier"],
         "inputs": {"conditions": plan["conditions"], "repetitions": plan["repetitions"], "limits": plan["limits"]},
-        "input_files_sha256": repository_files(),
+        "input_files_sha256": repository_files(plan["conditions"]),
         "started_at": plan["created_at"], "finished_at": max(ends, default=None),
         "sha256": {BUNDLE: hashlib.sha256(data).hexdigest(),
                    MANIFEST: hashlib.sha256(files[MANIFEST]).hexdigest(),

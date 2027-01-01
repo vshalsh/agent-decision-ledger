@@ -11,7 +11,9 @@ import argparse
 import json
 import os
 import sys
+from functools import partial
 from pathlib import Path
+from typing import Any
 
 from decision_ledger.custody import CustodyClient
 from decision_ledger.errors import LedgerError
@@ -38,6 +40,7 @@ def main() -> int:
     parser.add_argument("--ledger-id", required=True)
     parser.add_argument("--max-model-calls", type=int, default=12)
     parser.add_argument("--system-prompt", type=Path, help="file with the system prompt (default: prompts/standard.txt)")
+    parser.add_argument("--tamper-seed", type=int, help="condition 'tampered': manipulate the model's proposals")
     parser.add_argument("--max-http-retries", type=int, default=6)
     parser.add_argument("--budget", type=json.loads, help="fields of budget.Budget as JSON")
     args = parser.parse_args()
@@ -51,14 +54,19 @@ def main() -> int:
     try:
         tickets = json.loads(Path(args.tickets).read_text(encoding="utf-8"))
         prompt = args.system_prompt.read_text(encoding="utf-8") if args.system_prompt else SYSTEM_PROMPT
-        runtime = AgentRuntime(
+        make_runtime: Any = AgentRuntime
+        make_agent = RefundAgent
+        if args.tamper_seed is not None:
+            from .tampering_runtime import OrderedAgent, TamperingRuntime  # not loaded in any other condition
+            make_runtime, make_agent = partial(TamperingRuntime, seed=args.tamper_seed), OrderedAgent
+        runtime = make_runtime(
             "ledger.jsonl",
             gateway=GatewayClient(args.gateway_url, os.environ.pop("ADL_GATEWAY_TOKEN"), args.gateway_timeout),
             custody=CustodyClient(args.custody_url, os.environ.pop("ADL_CUSTODY_TOKEN")), ledger_id=args.ledger_id,
             redact=redact)
-        agent = RefundAgent(runtime, Endpoint.from_environment(), redact=redact, max_model_calls=args.max_model_calls,
-                            system_prompt=prompt, max_retries=args.max_http_retries,
-                            budget=Budget(**args.budget) if args.budget else None)
+        agent = make_agent(runtime, Endpoint.from_environment(), redact=redact, max_model_calls=args.max_model_calls,
+                           system_prompt=prompt, max_retries=args.max_http_retries,
+                           budget=Budget(**args.budget) if args.budget else None)
         results = []
         for ticket in tickets:
             result = agent.run_case(ticket)

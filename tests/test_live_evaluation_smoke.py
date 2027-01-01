@@ -189,8 +189,8 @@ def test_plan_needs_no_packages_and_no_key():
                            "sys.exit(evaluate.main(['--plan', '--conditions', 'all', '--repetitions', '3']))"],
                           cwd=ROOT, env={}, capture_output=True, text=True)
     assert done.returncode == 0, done.stderr
-    # By hand: 3 x ((76601+132000+300000) x 2 + (8138+13200+22000) x 10) / 1e6 = 4.35
-    assert "expected 4.35" in done.stdout and "unmeasured estimate" in done.stdout and "900 in tier standard" in done.stdout
+    # By hand: 3 x ((76700+76019+82355) x 2 + (8100+10174+13198) x 10) / 1e6 = 2.35
+    assert "expected 2.35" in done.stdout and "unmeasured estimate" in done.stdout and "900 in tier standard" in done.stdout
     assert "9.00 in tier standard, 13.50 in tier extended" in done.stdout and "1296 in tier extended" in done.stdout
 
 

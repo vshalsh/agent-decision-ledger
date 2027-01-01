@@ -1565,7 +1565,9 @@ def test_model_sends_parallel_tool_calls(tmp_path, monkeypatch):
     result = misbehave(tmp_path, monkeypatch, steps)
     assert result.code == 0, result.output[-2000:]
     assert result.refunds() == [T01]
-    assert len(statements_of(result, "execution")) == 6  # all six reached the gateway
+    # The calls run in threads, so close_case can overtake a proposal, which the runtime then rejects.
+    late = [e for e in events(result, "proposal_rejected") if e["problem"] == "the case is already closed"]
+    assert len(statements_of(result, "execution")) + len(late) == 6  # each one reached the gateway or is recorded
     assert_evidence_holds(result)
 
 
