@@ -363,7 +363,7 @@ def test_outcomes_are_compared_with_the_manifest(tmp_path, monkeypatch, root, lo
     assert {d["test"]: (d["expected"], d["observed"])
             for d in step["expected_outcomes"]["differences"]} == differences
     text = reproduce.summary({"tier": "x", "result": "x", "exit_code": 1, "source": CLEAN, "steps": [step],
-                              "environment": {"python": "", "platform": "", "euid": 0}, "not_in_tier": []})
+                              "environment": {"python": "", "platform": "", "cpu_count": 1, "euid": 0}, "not_in_tier": []})
     assert all(name in text for name in differences)
     ctx.live = False
     assert reproduce.execute(ctx, "s", "t", reproduce.governed_tests)["status"] == "failed"
@@ -380,7 +380,7 @@ def test_tests_that_need_a_checkout_may_skip_only_without_one(tmp_path, monkeypa
     monkeypatch.setattr(reproduce, "git_root", lambda: str(tmp_path) if with_git else None)
     ctx, step = Prepared(tmp_path, ""), {}
     ctx.root = ctx.live = True
-    found = {NAMES[0]: "PASSED", reproduce.NEED_CHECKOUT[0]: "PASSED", reproduce.NEED_CHECKOUT[1]: outcome}
+    found = {**dict.fromkeys((*reproduce.NEED_CHECKOUT, NAMES[0]), "PASSED"), reproduce.NEED_CHECKOUT[1]: outcome}
     reproduce.compare_outcomes(ctx, step, "x", {k: v for k, v in found.items() if v})
     assert (step["expected_outcomes"]["differences"] == []) is equal
     assert ("not_compared" in step) is (outcome == "SKIPPED" and not with_git)
@@ -391,7 +391,9 @@ def test_only_these_tests_need_an_earlier_commit():
         "test_original_conditions_plan_and_figures_are_those_of_main": "b1441f1",
         "test_original_conditions_inputs_are_those_of_main": "b1441f1",
         "test_a_bundle_made_at_main_verifies_there_and_here_fails_only_on_provenance": "b1441f1",
-        "test_a_bundle_made_at_another_commit_does_not_name_the_workflow_around_the_tests": "b1441f1"}
+        "test_a_bundle_made_at_another_commit_does_not_name_the_workflow_around_the_tests": "b1441f1",
+        "test_the_committed_bundles_verify_with_the_code_that_made_them[b1441f1]": "b1441f1",
+        "test_the_committed_bundles_verify_with_the_code_that_made_them[6c1b0cb]": "6c1b0cb"}
 
 
 def test_the_steps_run_without_the_variables_of_a_workflow(tmp_path, monkeypatch):
@@ -522,8 +524,9 @@ def test_a_test_missing_from_the_log_is_noticed(tmp_path):
 
 # -- verdict -----------------------------------------------------------------------------
 
-def run_main(tmp_path, monkeypatch, *args, function=_matched):
+def run_main(tmp_path, monkeypatch, *args, function=_matched, python="3.12.3"):
     monkeypatch.setattr(reproduce, "STEPS", (("s", "title", ("core",), function),))
+    monkeypatch.setattr(reproduce.platform, "python_version", lambda: python)
     code = reproduce.main(["--out", str(tmp_path / "out"), *args])
     report = json.loads((tmp_path / "out" / "reproduction-report.json").read_text())
     assert report["exit_code"] == code
@@ -533,6 +536,32 @@ def run_main(tmp_path, monkeypatch, *args, function=_matched):
 def test_a_clean_full_run_names_the_commit(tmp_path, monkeypatch):
     code, result, text = run_main(tmp_path, monkeypatch)
     assert (code, result) == (0, f"REPRODUCED at {COMMIT}") and "not checked" not in text
+
+
+def test_another_python_version_is_named_and_changes_no_exit_code(tmp_path, monkeypatch):
+    code, result, text = run_main(tmp_path, monkeypatch, python="3.14.4")
+    assert (code, result) == (0, f"REPRODUCED at {COMMIT}, on Python 3.14.4")
+    assert "\nPython 3.14.4, " in text and f", {os.cpu_count()} CPUs, " in text
+    assert "the tested version is Python 3.12; this run used 3.14.4" in text
+
+    def differs(ctx, step):
+        reproduce.check(step, "x", False)
+
+    shutil.rmtree(tmp_path / "out")
+    code, result, text = run_main(tmp_path, monkeypatch, function=differs, python="3.14.4")
+    assert (code, result) == (1, "NOT REPRODUCED") and "the tested version is Python 3.12" in text
+    shutil.rmtree(tmp_path / "out")
+    code, _, text = run_main(tmp_path, monkeypatch, function=differs)
+    assert code == 1 and "tested version" not in text
+
+
+@pytest.mark.parametrize("outcomes, note", [
+    (["PASSED", "XFAIL"], ""), (["PASSED", "SKIPPED"], ", 1 test skipped"), (["SKIPPED"] * 4, ", 4 tests skipped")])
+def test_skipped_tests_qualify_the_result(tmp_path, monkeypatch, outcomes, note):
+    """As in a shallow clone, where tests may skip because an earlier commit is missing."""
+    code, result, _ = run_main(tmp_path, monkeypatch, function=lambda ctx, step: step.update(
+        tests={f"tests/test_x.py::test_{i}": outcome for i, outcome in enumerate(outcomes)}))
+    assert (code, result) == (0, f"REPRODUCED at {COMMIT}{note}")
 
 
 def test_a_reduced_run_never_exits_0(tmp_path, monkeypatch):
@@ -570,7 +599,7 @@ def repository(tmp_path, monkeypatch):
         pytest.skip("needs git")
     tree = tmp_path / "tree"
     for name in ("decision_ledger/a.py", "decision_ledger/a/b.py", "decision_ledger/a-b",
-                 "bench/custody/results/kill9.json", "README.md"):
+                 "bench/custody/results/kill9.json", "evidence/live/1/evaluation-bundle.tar.gz", "README.md"):
         (tree / name).parent.mkdir(parents=True, exist_ok=True)
         (tree / name).write_text(name)
     (tree / "decision_ledger" / "a.py").chmod(0o755)
@@ -582,13 +611,14 @@ def repository(tmp_path, monkeypatch):
     return tree
 
 
-def test_an_edited_result_is_named_and_does_not_exit_0(tmp_path, monkeypatch, repository):
+@pytest.mark.parametrize("name", ["bench/custody/results/kill9.json", "evidence/live/1/evaluation-bundle.tar.gz"])
+def test_an_edited_result_is_named_and_does_not_exit_0(tmp_path, monkeypatch, repository, name):
     assert run_main(repository, monkeypatch)[0] == 0  # its own output directory is no change
     shutil.rmtree(repository / "out")
-    (repository / "bench/custody/results/kill9.json").write_text("edited")
+    (repository / name).write_text("edited")
     code, result, text = run_main(tmp_path, monkeypatch)
     assert code == 5 and result.startswith("REPRODUCED WITH LOCAL CHANGES")
-    assert "COMMITTED EVIDENCE MODIFIED:  M bench/custody/results/kill9.json" in text
+    assert f"COMMITTED EVIDENCE MODIFIED:  M {name}" in text
 
 
 def test_a_change_during_the_run_is_noticed(tmp_path, monkeypatch, repository):

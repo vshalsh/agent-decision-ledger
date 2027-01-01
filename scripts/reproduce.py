@@ -21,7 +21,9 @@ Exit code (the first that applies)
   4  REPRODUCED (REDUCED: ...): nothing differed in a run made smaller with --kill9-trials
   5  REPRODUCED WITH LOCAL CHANGES, or AT AN UNKNOWN COMMIT: nothing differed, but the files
      are not, or are not known to be, those of a commit
-  0  REPRODUCED at COMMIT: every step ran in full on a clean tree and nothing differed
+  0  REPRODUCED at COMMIT: every step ran on a clean tree and nothing differed
+The status also names what makes a result weaker without changing the code: a commit that was only stated, tests
+that were skipped, and a Python version other than the tested one. Only without such a note is it unqualified.
 
 Standard library only. REPRODUCING.md maps the claims to the steps.
 """
@@ -55,6 +57,7 @@ SEPARATE_RUN = "default-separate-users"
 ABSENT = "<absent>"
 SUMMARY_ROWS = 20  # differences printed per step; the report has all
 KILL9_TRIALS = 50  # in the committed result
+TESTED_PYTHON = "3.12"  # of the governed results, of bench/expected/, and of the runs of this script in CI
 # The committed custody test log is from a root run. Without root only this test may skip.
 ROOT_ONLY_CUSTODY_TEST = "test_privilege_separation_between_custodian_and_agent_users"
 
@@ -508,7 +511,9 @@ def profile(ctx: Context) -> str:
 
 # Without a Git checkout, as in the container, these skip; with one they must run.
 NEED_CHECKOUT = ("tests/test_live_evaluation.py::test_require_commit_against_a_real_head",
-                 "tests/test_live_evaluation.py::test_an_edited_pricing_file_runs_but_does_not_verify_elsewhere")
+                 "tests/test_live_evaluation.py::test_an_edited_pricing_file_runs_but_does_not_verify_elsewhere",
+                 # The image build leaves the recorded live evidence out.
+                 "tests/test_verify_live_evidence.py::test_the_committed_bundles_have_the_digests_from_the_job_logs")
 # These compare with the code at an earlier commit. They skip where that commit is not in the checkout: in an
 # unpacked archive, in the container and in a shallow clone. Where it is there, they must run.
 NEED_COMMIT = {
@@ -517,7 +522,9 @@ NEED_COMMIT = {
     "tests/test_redteam_conditions.py::test_a_bundle_made_at_main_verifies_there_and_here_fails_only_on_provenance":
         "b1441f1",
     "tests/test_redteam_conditions.py::test_a_bundle_made_at_another_commit_does_not_name_the_workflow_around_the_tests":
-        "b1441f1"}
+        "b1441f1",
+    "tests/test_verify_live_evidence.py::test_the_committed_bundles_verify_with_the_code_that_made_them[b1441f1]": "b1441f1",
+    "tests/test_verify_live_evidence.py::test_the_committed_bundles_verify_with_the_code_that_made_them[6c1b0cb]": "6c1b0cb"}
 
 
 def may_skip() -> dict[str, str]:
@@ -831,7 +838,7 @@ def source(out: Optional[Path] = None) -> dict:
 
 def is_evidence(change: str) -> bool:
     """Does this line of `git status --porcelain` concern a committed result or expectation?"""
-    return re.search(r"(^|[ \"])bench/((\S+/)?results|\S+/reference|expected)/", change) is not None
+    return re.search(r"(^|[ \"])(bench/((\S+/)?results|\S+/reference|expected)|evidence/live)/", change) is not None
 
 
 def cut(text: str, limit: int) -> str:
@@ -846,8 +853,10 @@ def summary(report: dict) -> str:
     origin = report["source"]
     note = ", commit not checked" if origin["commit"] and origin["commit_from"] != "git" else ""
     lines = [f"Reproduction, tier {report['tier']}: {report['result']} (exit {report['exit_code']})",
-             f"commit {origin['commit'] or 'unknown'}{note}, Python {report['environment']['python']}, "
-             f"{report['environment']['platform']}, euid {report['environment']['euid']}"]
+             f"commit {origin['commit'] or 'unknown'}{note}", machine(report["environment"])]
+    if other_python(report["environment"]["python"]):
+        lines.append(f"note: the tested version is Python {TESTED_PYTHON}; this run used {report['environment']['python']}"
+                     + (". See the supported platforms in REPRODUCING.md" if report["exit_code"] == 1 else ""))
     changes = origin["changed_files"]
     evidence, others = [c for c in changes if is_evidence(c)], [c for c in changes if not is_evidence(c)]
     if origin["working_tree_clean"] is False:
@@ -900,7 +909,16 @@ def summary(report: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def verdict(steps: list[dict], origin: dict, trials: int) -> tuple[str, int]:
+def other_python(version: str) -> bool:
+    return version.split(".")[:2] != TESTED_PYTHON.split(".")
+
+
+def machine(environment: dict) -> str:
+    return (f"Python {environment['python']}, {environment['platform']}, {environment['cpu_count']} CPUs, "
+            f"euid {environment['euid']}")
+
+
+def verdict(steps: list[dict], origin: dict, trials: int, python: str = TESTED_PYTHON) -> tuple[str, int]:
     """The exit codes are explained at the top of this file and in REPRODUCING.md."""
     states = {s["status"] for s in steps}
     reduced = f" (REDUCED: {trials} of {KILL9_TRIALS} kill -9 trials)" if trials != KILL9_TRIALS else ""
@@ -916,6 +934,11 @@ def verdict(steps: list[dict], origin: dict, trials: int) -> tuple[str, int]:
         text, code = f"REPRODUCED{reduced} at {origin['commit']}", 0
     if origin["commit"] and origin["commit_from"] != "git":
         text += ", commit not checked"
+    skipped = sum(outcome == "SKIPPED" for s in steps for outcome in s.get("tests", {}).values())
+    if skipped:
+        text += f", {skipped} test{'s' * (skipped > 1)} skipped"
+    if other_python(python):
+        text += f", on Python {python}"
     return text, 4 if reduced else code
 
 
@@ -1020,6 +1043,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         "environment": {"python": platform.python_version(), "platform": platform.platform(),
                         "cpu_count": os.cpu_count(), "euid": os.geteuid() if hasattr(os, "geteuid") else None},
         "not_in_tier": [name for name, _, tiers, _ in STEPS if args.tier not in tiers], "steps": []}
+    print(machine(report["environment"]), file=sys.stderr)
+    if other_python(report["environment"]["python"]):
+        print(f"note: the tested version is Python {TESTED_PYTHON}", file=sys.stderr, flush=True)
     for name, title, tiers, function in STEPS:
         if args.tier in tiers:
             print(f"running {name}: {title}", file=sys.stderr, flush=True)
@@ -1030,7 +1056,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     if after != report["source"]:  # edited, or another commit checked out, while the steps ran
         changes = dict.fromkeys([*report["source"]["changed_files"], *after["changed_files"], "changed during the run"])
         report["source"].update(working_tree_clean=False, changed_files=list(changes))
-    report["result"], report["exit_code"] = verdict(report["steps"], report["source"], args.kill9_trials)
+    report["result"], report["exit_code"] = verdict(report["steps"], report["source"], args.kill9_trials,
+                                                    report["environment"]["python"])
     (out / "reproduction-report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     text = summary(report)
     (out / "summary.txt").write_text(text, encoding="utf-8")

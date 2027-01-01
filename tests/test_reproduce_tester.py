@@ -573,10 +573,11 @@ def test_only_the_environment_of_the_evaluation_is_not_compared():
     assert reproduce.ENVIRONMENT[0] == "environment.**"
 
 
-def test_only_two_named_tests_may_skip_without_a_checkout():
+def test_only_three_named_tests_may_skip_without_a_checkout():
     assert [name.split("::")[1] for name in reproduce.NEED_CHECKOUT] == [
         "test_require_commit_against_a_real_head",
-        "test_an_edited_pricing_file_runs_but_does_not_verify_elsewhere"]
+        "test_an_edited_pricing_file_runs_but_does_not_verify_elsewhere",
+        "test_the_committed_bundles_have_the_digests_from_the_job_logs"]
 
 
 def test_the_trust_for_the_simulated_user_stays_in_the_throwaway_home(tmp_path, monkeypatch):
