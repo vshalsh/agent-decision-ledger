@@ -302,7 +302,10 @@ def test_the_committed_bundles_have_the_digests_from_the_job_logs():
         assert sorted(p.name for p in directory.iterdir()) == [
             "PROVENANCE.json", "PROVENANCE.md", live.BUNDLE, "evaluation.md"]
         assert sha256((directory / live.BUNDLE).read_bytes()).hexdigest() == row["sha256"]
-        note = (directory / "PROVENANCE.md").read_text(encoding="utf-8")
+        # Every check that needs no history, so that it is made in an archive and a shallow clone too.
+        results = live.check(row, directory / live.BUNDLE, {}, TABLE["endpoint_host"], committed=True)
+        assert [status for status, _ in results] == [live.PASSED] * 4 + [live.UNCHECKED] + [live.PASSED] * 3, results
+        note =(directory / "PROVENANCE.md").read_text(encoding="utf-8")
         listed = next(line for line in (ROOT / "evidence/README.md").read_text(encoding="utf-8").splitlines()
                       if line.startswith(f"| [{row['run_id']}]"))
         cost = listed.split(" | ")[-2]
