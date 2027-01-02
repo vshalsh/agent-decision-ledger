@@ -48,6 +48,35 @@ with `--separate-users`, the exit code, the verification and reconcile counts, t
 in the business system, gateway refusals by reason, approver denials, rejections by the agent's runtime, the isolation block, the timings from
 `run.json`, and the commit and environment. Exit code 1 if any run fails or cannot be run.
 
+## Bursts of clients
+
+`burst.py` measures how many clients get no answer when all of them connect at the same instant. It starts real servers and one
+process per client. **The numbers depend on the machine**, above all on its CPUs, and vary between runs;
+`reproduce.py` does not compare them. No language model is involved.
+
+```sh
+.venv/bin/python -B bench/governed/burst.py -o runs/burst.json     # about 7 min, no root
+```
+
+[`results/burst.json`](results/burst.json), made on 2027-01-02 at `b2b9aca` on a virtual machine with 2 CPUs, ten rounds each. Requests
+lost, of those sent:
+
+| Clients at once | Sent | Example gateway, queue of 5 (before ticket L-012) | Example gateway, queue of 128 (now) | Custodian, queue of 5 (as it is) |
+|---|---|---|---|---|
+| 8 | 80 | 0 | 0 | 0 |
+| 16 | 160 | 11 | 0 | 9 |
+| 32 | 320 | 144 | 0 | 143 |
+| 64 | 640 | 438 | 0 | 393 |
+| 128 | 1,280 | 951 | 0 | 976 |
+
+- Every loss was a connection reset, and their number equals the kernel's count `SyncookiesFailed` in every row. With 8 clients
+  and a queue of 5 a few answers came a second late.
+- "Queue of 5" for the gateway is the present code with only that number changed.
+- One refund was paid in every run, and the gateway logged one statement for each request that was answered.
+- The system test measured the same with a harness of its own on the same kind of machine, against the real code before the fix (`946961f`): 0, 9, 152,
+  528 and 1,329 lost of 120, 240, 480, 960 and 1,920 with 8, 16, 32, 64 and 128 clients, and 0 after it. That harness is not in this repository.
+- It does not show how many clients are too many on a machine with more CPUs.
+
 ## What it shows
 
 - For these seven fixed sequences of tool calls, which refunds reach the synthetic business

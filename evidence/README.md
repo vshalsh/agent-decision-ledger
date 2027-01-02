@@ -82,11 +82,28 @@ git worktree add --detach ../adl-6c1b0cb 6c1b0cbb4b164afc6f81a87467600b99122daee
 python3 -B scripts/verify_live_evidence.py DIRECTORY --checkout ../adl-b1441f1 --checkout ../adl-6c1b0cb
 ```
 
-For each run the script compares the SHA-256 with `live/digests.json` and the two files beside the bundle with the bundle, runs
-`verify_bundle` of the commit that made it, and looks for refunds that were paid twice, which the three original
-conditions do not check themselves. Exit code 0 means that all runs it was asked about passed, 1 that something differed, and 3 that
-a bundle or the code of its commit was missing. With a directory and without
+For each run the script compares the SHA-256 with `live/digests.json`; the model, conditions, repetitions and commit stated there,
+and the two files beside the bundle, with the bundle; runs `verify_bundle` of the commit that made it; and looks for refunds that were
+paid twice, which the three original conditions do not check themselves. For the committed runs it also compares the facts in `PROVENANCE.md`, and
+requires that each directory has its four files and no other, and that the directories and the rows marked `committed` are the same runs.
+An extra file is a failure and not a warning, because whoever finds it there will take it for evidence.
+
+The last line says how many checks were expected, so none can drop out unseen. Exit code 0 means that all of them were made and
+passed, 1 that something differed or a committed file is missing, and 3 that nothing differed but a downloaded file or the code of a
+commit was missing. With a directory and without
 `--checkout` it uses this repository, which is newer than both commits, and prints the commits to check out.
+
+**What this protects, and what not.** The anchor is the SHA-256 of the bundle that GitHub shows in the log of the job
+that made it. `live/digests.json` is a convenience copy of those digests: **compare it with the job logs**, which the table above links.
+The command finds damage, and edits that do not fit together. It does not find
+
+- a bundle that was replaced together with its digest in `digests.json` and the other places that state it. The keys in a bundle
+  are public, so such a bundle can be made to verify;
+- a run that was removed together with its row. The test suite names the four runs, but that is a file in the same repository;
+- a change in the free text of `PROVENANCE.md`, in the description of the runner in `PROVENANCE.json`, or in the rows of runs that
+  are not committed. For those rows there is nothing here to compare with.
+
+Against a deliberate change of the repository only its history, and the job logs as long as GitHub keeps them, can help.
 
 ## Layout
 

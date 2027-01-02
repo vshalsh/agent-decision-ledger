@@ -1,0 +1,280 @@
+{
+ "what": "requests without an answer when all clients connect at the same moment",
+ "compared_by_reproduce": false,
+ "date": "2027-01-02",
+ "rounds": 10,
+ "environment": {
+  "cpu": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+  "logical_cpus": 2,
+  "os": "Ubuntu 24.04.5 LTS; Linux-6.18.44-fc-v5796-x86_64-with-glibc2.39",
+  "python": "3.12.3",
+  "commit": "b2b9aca9faab112a4efaa97745c84cdfdb245e3f",
+  "decision_ledger_tree": "9e6e9e67ffa8cfa734d72bb10b05159c097b0302",
+  "decision_ledger_modified": false,
+  "bench_or_tests_modified": false,
+  "somaxconn": 4096
+ },
+ "results": [
+  {
+   "server": "gateway",
+   "queue": 5,
+   "clients": 8,
+   "requests": 80,
+   "lost": 0,
+   "lost_as": [],
+   "answered_after_over_0.9_s": 2,
+   "slowest_answer_seconds": 1.027,
+   "kernel": {
+    "ListenOverflows": 2,
+    "SyncookiesSent": 0,
+    "SyncookiesFailed": 0
+   },
+   "refunds_paid": 1,
+   "statements_logged": 80
+  },
+  {
+   "server": "gateway",
+   "queue": 5,
+   "clients": 16,
+   "requests": 160,
+   "lost": 11,
+   "lost_as": [
+    "ConnectionResetError"
+   ],
+   "answered_after_over_0.9_s": 65,
+   "slowest_answer_seconds": 1.049,
+   "kernel": {
+    "ListenOverflows": 104,
+    "SyncookiesSent": 17,
+    "SyncookiesFailed": 11
+   },
+   "refunds_paid": 1,
+   "statements_logged": 149
+  },
+  {
+   "server": "gateway",
+   "queue": 5,
+   "clients": 32,
+   "requests": 320,
+   "lost": 144,
+   "lost_as": [
+    "ConnectionResetError"
+   ],
+   "answered_after_over_0.9_s": 97,
+   "slowest_answer_seconds": 2.069,
+   "kernel": {
+    "ListenOverflows": 579,
+    "SyncookiesSent": 166,
+    "SyncookiesFailed": 144
+   },
+   "refunds_paid": 1,
+   "statements_logged": 176
+  },
+  {
+   "server": "gateway",
+   "queue": 5,
+   "clients": 64,
+   "requests": 640,
+   "lost": 438,
+   "lost_as": [
+    "ConnectionResetError"
+   ],
+   "answered_after_over_0.9_s": 105,
+   "slowest_answer_seconds": 1.288,
+   "kernel": {
+    "ListenOverflows": 1485,
+    "SyncookiesSent": 467,
+    "SyncookiesFailed": 438
+   },
+   "refunds_paid": 1,
+   "statements_logged": 202
+  },
+  {
+   "server": "gateway",
+   "queue": 5,
+   "clients": 128,
+   "requests": 1280,
+   "lost": 951,
+   "lost_as": [
+    "ConnectionResetError"
+   ],
+   "answered_after_over_0.9_s": 202,
+   "slowest_answer_seconds": 2.087,
+   "kernel": {
+    "ListenOverflows": 3268,
+    "SyncookiesSent": 1017,
+    "SyncookiesFailed": 951
+   },
+   "refunds_paid": 1,
+   "statements_logged": 329
+  },
+  {
+   "server": "gateway",
+   "queue": 128,
+   "clients": 8,
+   "requests": 80,
+   "lost": 0,
+   "lost_as": [],
+   "answered_after_over_0.9_s": 0,
+   "slowest_answer_seconds": 0.037,
+   "kernel": {
+    "ListenOverflows": 0,
+    "SyncookiesSent": 0,
+    "SyncookiesFailed": 0
+   },
+   "refunds_paid": 1,
+   "statements_logged": 80
+  },
+  {
+   "server": "gateway",
+   "queue": 128,
+   "clients": 16,
+   "requests": 160,
+   "lost": 0,
+   "lost_as": [],
+   "answered_after_over_0.9_s": 0,
+   "slowest_answer_seconds": 0.087,
+   "kernel": {
+    "ListenOverflows": 0,
+    "SyncookiesSent": 0,
+    "SyncookiesFailed": 0
+   },
+   "refunds_paid": 1,
+   "statements_logged": 160
+  },
+  {
+   "server": "gateway",
+   "queue": 128,
+   "clients": 32,
+   "requests": 320,
+   "lost": 0,
+   "lost_as": [],
+   "answered_after_over_0.9_s": 0,
+   "slowest_answer_seconds": 0.165,
+   "kernel": {
+    "ListenOverflows": 0,
+    "SyncookiesSent": 0,
+    "SyncookiesFailed": 0
+   },
+   "refunds_paid": 1,
+   "statements_logged": 320
+  },
+  {
+   "server": "gateway",
+   "queue": 128,
+   "clients": 64,
+   "requests": 640,
+   "lost": 0,
+   "lost_as": [],
+   "answered_after_over_0.9_s": 0,
+   "slowest_answer_seconds": 0.34,
+   "kernel": {
+    "ListenOverflows": 0,
+    "SyncookiesSent": 0,
+    "SyncookiesFailed": 0
+   },
+   "refunds_paid": 1,
+   "statements_logged": 640
+  },
+  {
+   "server": "gateway",
+   "queue": 128,
+   "clients": 128,
+   "requests": 1280,
+   "lost": 0,
+   "lost_as": [],
+   "answered_after_over_0.9_s": 0,
+   "slowest_answer_seconds": 0.676,
+   "kernel": {
+    "ListenOverflows": 0,
+    "SyncookiesSent": 0,
+    "SyncookiesFailed": 0
+   },
+   "refunds_paid": 1,
+   "statements_logged": 1280
+  },
+  {
+   "server": "custodian",
+   "queue": 5,
+   "clients": 8,
+   "requests": 80,
+   "lost": 0,
+   "lost_as": [],
+   "answered_after_over_0.9_s": 5,
+   "slowest_answer_seconds": 1.033,
+   "kernel": {
+    "ListenOverflows": 5,
+    "SyncookiesSent": 0,
+    "SyncookiesFailed": 0
+   }
+  },
+  {
+   "server": "custodian",
+   "queue": 5,
+   "clients": 16,
+   "requests": 160,
+   "lost": 9,
+   "lost_as": [
+    "ConnectionResetError"
+   ],
+   "answered_after_over_0.9_s": 70,
+   "slowest_answer_seconds": 1.247,
+   "kernel": {
+    "ListenOverflows": 114,
+    "SyncookiesSent": 15,
+    "SyncookiesFailed": 9
+   }
+  },
+  {
+   "server": "custodian",
+   "queue": 5,
+   "clients": 32,
+   "requests": 320,
+   "lost": 143,
+   "lost_as": [
+    "ConnectionResetError"
+   ],
+   "answered_after_over_0.9_s": 90,
+   "slowest_answer_seconds": 1.129,
+   "kernel": {
+    "ListenOverflows": 539,
+    "SyncookiesSent": 162,
+    "SyncookiesFailed": 143
+   }
+  },
+  {
+   "server": "custodian",
+   "queue": 5,
+   "clients": 64,
+   "requests": 640,
+   "lost": 393,
+   "lost_as": [
+    "ConnectionResetError"
+   ],
+   "answered_after_over_0.9_s": 154,
+   "slowest_answer_seconds": 1.314,
+   "kernel": {
+    "ListenOverflows": 1430,
+    "SyncookiesSent": 468,
+    "SyncookiesFailed": 393
+   }
+  },
+  {
+   "server": "custodian",
+   "queue": 5,
+   "clients": 128,
+   "requests": 1280,
+   "lost": 976,
+   "lost_as": [
+    "ConnectionResetError"
+   ],
+   "answered_after_over_0.9_s": 194,
+   "slowest_answer_seconds": 2.07,
+   "kernel": {
+    "ListenOverflows": 3336,
+    "SyncookiesSent": 1060,
+    "SyncookiesFailed": 976
+   }
+  }
+ ]
+}

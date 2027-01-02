@@ -142,7 +142,7 @@ manipulate the requests inside the agent process.
 
 ## L-012 record: portability and recorded evidence (2027-01-02)
 
-Branch `L-012-portability-and-evidence`, from L-011. Status: built; awaiting system test and the gate.
+Branch `L-012-portability-and-evidence`, from L-011. Status: system test round 1 not passed; its findings are fixed below; awaiting the retest and the gate.
 
 The owner ran tier `all` at `416e631` on his own laptop (Ubuntu, CPython 3.14.4, 12 CPUs). Every evidence step matched and two
 of 655 governed tests failed, so the result was `NOT REPRODUCED`.
@@ -163,3 +163,16 @@ of 655 governed tests failed, so the result was `NOT REPRODUCED`.
   feature instead: one pass per job, each with a record, and a merge that refuses passes that do not belong together.
 - Open: the custodian has the same queue of five and was left alone, because the library is frozen (`docs/CUSTODY.md`, Limits). The
   seven other bundles are not committed, and GitHub deletes them on 2027-04-01. The owner's machine has not rerun the fixed version.
+
+**System test, round 1** (at `b911d1a`; CI changes in `1da003f`). Verdict: not ready. Confirmed: the queue of the gateway and its client, the tests
+without a system `python`, the named versions and skips, the recorded evidence, the passes and their merge, tier `all`
+(`REPRODUCED` at `1da003f`), and the items of L-011. Found:
+
+| | Finding | Fix |
+|---|---|---|
+| D1 | The check of the recorded evidence passed with a committed file deleted | Every file is required and named if missing; the expected number of checks is printed |
+| D2 | With `--out` in a tracked directory, a pass or a merge called a changed tree clean. A tier run needs an empty directory, so it could hide only that tracked files had been deleted there | Output inside the checkout only where Git ignores it, for all three. Nothing is left out of the comparison with the commit any more |
+| D3 | Edits of `PROVENANCE.md`, of the address of the run, of the repetitions in `digests.json`, a missing row and an extra file passed | What is stated twice is compared; rows and directories must be the same runs; extra files fail. What cannot be found is in `evidence/README.md` |
+| D4 | `failed_connects` was missing for error answers and in the totals | Counted in the totals of `run.json`, named in errors. No compared field changed |
+| D5 | The README said that exit 0 means every step ran in full | It says that tests may skip and that the result names how many |
+| D6 | Two figures had no source in the repository | `bench/governed/burst.py` and its result; the runs on Python 3.13 and 3.14 are called an observation |

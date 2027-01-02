@@ -245,8 +245,9 @@ protected.
 - **One custodian, no replication.** While it is down nothing can be committed or checked.
   There is no rate limit or connection limit.
 - **Bursts of clients.** Only five connections can wait to be accepted. If more clients connect at the same
-  moment, Linux delays some by a second or more and resets others after they have sent their request. With 32
-  clients committing at once, 131 of 320 requests were reset on a machine with two CPUs. The client does not
+  moment, Linux delays some by a second or more and resets others after they have sent their request. On a
+  machine with two CPUs no commit was lost with 8 clients at once, 9 of 160 with 16, and 143 of 320 with 32
+  ([bench/governed/](../bench/governed/README.md#bursts-of-clients)); other machines will differ. The client does not
   try again. A commit without an answer may or may not have been accepted; `adl custody status` shows which.
   Commits by a few producers, or one after the other, are not affected.
 - **Oversized records.** A record that does not fit in one 8 MiB request cannot be

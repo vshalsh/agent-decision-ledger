@@ -11,6 +11,12 @@
   the number of skipped tests. Exit codes are unchanged. `REPRODUCING.md` lists the platforms and what was seen on each.
 - `reproduce.py --write-expected` can also run one pass at a time (`--list-passes`, `--pass NAME`), and `--merge` writes the lists
   only from complete passes of the same commit, clean tree and environment. The single command works as before.
+- `verify_live_evidence.py` requires every file of a committed run, compares what `digests.json`, `PROVENANCE.json` and
+  `PROVENANCE.md` state with the bundle, refuses extra files and runs without a row, and says how many checks it expected.
+- `reproduce.py` refuses an `--out` inside the checkout that Git does not ignore. It used to leave that directory out of the check
+  for local changes, which could hide them.
+- The totals of a run count failed connects, and errors name them. New `bench/governed/burst.py` with its result: lost requests in bursts
+  of clients, for the gateway before and after the change and for the custodian. It depends on the machine and is not compared.
 - The bundles of four paid runs are committed below `evidence/live/`. `scripts/verify_live_evidence.py` without arguments
   checks them, with the code of the commits that made them. It runs no model. An edited file there is named as modified evidence.
 

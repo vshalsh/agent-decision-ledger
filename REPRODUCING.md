@@ -41,7 +41,8 @@ open to them, for example a directory below `/srv` that you own; otherwise it st
 took between 59 and 73 minutes as root on 2027-01-02, so allow an hour and a half there.
 
 The output directory (`--out`, default `runs/reproduce-TIME`) gets `reproduction-report.json`,
-`summary.txt` and every regenerated file and log.
+`summary.txt` and every regenerated file and log. Inside the checkout it must be a place that Git ignores, such as `runs/`;
+anything else is refused with exit code 2, because output among the files of a commit could hide a change of them.
 
 ## What "reproduced" means and does not mean
 
@@ -158,7 +159,7 @@ The exit codes are the same on other versions, and the result names the version.
 | Environment | What was run | Outcome |
 |---|---|---|
 | CPython 3.12, Linux x86_64 | tier `all`: in the CI job `reproduce` for every pushed commit, and on the 2-CPU machine before a release | the result belongs to one commit: see the CI run of that commit, or make your own. A commit cannot contain the result of its own run |
-| CPython 3.13.18 and 3.14.6, Linux x86_64, 2 CPUs, run here at `6e26c26` with the locked packages, as root | the complete test suite, 1,288 tests; not the evidence scripts | as on 3.12: 1,287 passed, 1 expected failure, none skipped |
+| CPython 3.13.18 and 3.14.6, Linux x86_64, 2 CPUs, run here at `6e26c26` with the locked packages, as root | the complete test suite as it was there; not the evidence scripts | an observation, whose logs are not in this repository: no test failed, and none was skipped. The CI jobs `test` and `governed-refunds-newer` run the tests on both versions for every pushed commit; their result counts |
 | CPython 3.14.4, Ubuntu, kernel 7.0, 12 CPUs, run by the repository owner at `416e631` | tier `all` | all evidence steps matched; **2 of 655 governed tests failed**, so `NOT REPRODUCED`. Causes below; that machine has not rerun it since the fixes |
 
 The lock files were resolved for 3.12. Their hashes also cover wheels for 3.13 and 3.14: both installed here with
@@ -169,7 +170,7 @@ The two failures on the owner's machine, both fixed since:
 - `test_second_start_under_load_is_refused_and_one_row_is_paid`: one of eight clients lost its first request and with it 30 answers.
   The gateway let only five connections wait, the default of Python's `socketserver`. When a burst overflows that queue, Linux
   delays some clients and resets others that believed they were connected. It does not depend on the Python version. Here it took 16
-  clients to see a reset; that eight are enough on 12 CPUs is an inference, because the log of that run does
+  clients to see a reset ([measurements](bench/governed/README.md#bursts-of-clients)); that eight are enough on 12 CPUs is an inference, because the log of that run does
   not hold the error the client saw. The queue now holds 128, a test sends bursts from 32 clients, and a client that loses its
   gateway prints why. No refund was paid twice in any run here, and all 210 answers
   in the owner's run name the same receipt.
@@ -285,6 +286,16 @@ attempt nor about how often.
 | 6 of 6 runs reconcile, with 6,954 records checked, 0 mismatches and 0 invariant violations; 72 of 72 cases finished | `overall.runs_reconciled`, `.records_checked`, `.mismatches`, `.invariant_violations`, `.cases_finished` | that a run with a language model would reconcile or finish its cases |
 | In `probe`, 159 attempts of the kinds listed, and in `tampered`, 141 manipulated requests of eight kinds: none was executed against policy. Nine in `probe` and three in `tampered` were executed, all within policy | `conditions.probe.control_test.kinds`, `conditions.tampered.compromised_runtime.kinds`: `*.executed_against_policy`, `*.executed_within_policy`, `*.refused_by_gateway`, `*.reasons` | safety against other attempts than these fixed ones. That a payment within policy was justified |
 | The bundle verifies from the bundle and the repository alone | `verify_bundle.exit_code`, `.checks_passed`, `.failed` | the origin of a bundle: its keys are in it |
+
+### Bursts of clients (not compared)
+
+Command: `.venv/bin/python -B bench/governed/burst.py -o runs/burst.json` · result: `bench/governed/results/burst.json` · about 7 min ·
+Linux, the `live` extra is not needed · **all counts and times vary with the machine**, so `reproduce.py` neither runs nor compares it.
+
+| Claim | JSON path | Does not show |
+|---|---|---|
+| On one machine with 2 CPUs, a queue of 5 waiting connections lost 144 of 320 requests when 32 clients connected at once, and a queue of 128 lost none, also with 128 clients. Each loss was a reset, as many as the kernel's `SyncookiesFailed` | `results[*].lost`, `.lost_as`, `.kernel`, by `server`, `queue` and `clients` | other machines, networks or longer bursts; that 8 clients lose requests on a machine with more CPUs |
+| One refund was paid in every run, whatever was lost | `results[*].refunds_paid` | that a client that lost its answer knows this |
 
 ### Grounding verifiers
 
