@@ -29,7 +29,7 @@ Everything that changes a file happens here, before anything is reproduced.
 2. Set the version in `pyproject.toml`, `CITATION.cff` and `.zenodo.json` to the same value,
    and give the release a section in `CHANGELOG.md`. Leave out the DOI: it does not exist yet.
 3. If tests were added or removed since `bench/expected/` was written, write it again
-   ([REPRODUCING.md](../REPRODUCING.md#expected-test-outcomes)).
+   ([REPRODUCING.md](../REPRODUCING.md#expected-test-outcomes)), in one go or pass by pass.
 4. If a committed result is out of date, regenerate it in a commit that says what changed.
    The commit inside a result file (`environment.commit`) is always an earlier one: the file
    was committed after the run.

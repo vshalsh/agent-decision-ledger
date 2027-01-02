@@ -158,5 +158,8 @@ of 655 governed tests failed, so the result was `NOT REPRODUCED`.
 - The complete test suite also passes here on CPython 3.13.18 and 3.14.6, with the locked packages.
 - Four of the eleven bundles are committed. `scripts/verify_live_evidence.py` was run on real bundles for the first time and passed
   on all four; it needed no correction. New: it runs without arguments, and also compares the two files beside each bundle with it.
+- Writing the expected outcomes now takes longer on the development machine than a job may run there (2 hours), and an
+  attempt in one go was cut off without writing anything. Saved logs of that attempt were not used. The owner chose a tested
+  feature instead: one pass per job, each with a record, and a merge that refuses passes that do not belong together.
 - Open: the custodian has the same queue of five and was left alone, because the library is frozen (`docs/CUSTODY.md`, Limits). The
   seven other bundles are not committed, and GitHub deletes them on 2027-04-01. The owner's machine has not rerun the fixed version.

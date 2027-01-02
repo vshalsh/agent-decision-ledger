@@ -34,7 +34,11 @@ open to them, for example a directory below `/srv` that you own; otherwise it st
 | `core` | integrity, five modes, refusals, kill -9, test suite without the governed-refunds tests | pytest |
 | `privileged` | core + custodian and agent as two users | Linux, root |
 | `governed` | core + seven scripted governed-refunds runs, their tests and those of the live evaluation (also scripted) | the `live` extra, Python 3.11+ |
-| `all` (about 50 min) | all of the above + the scripted run and the scripted evaluation under three users + custody latency | Linux, root, the `live` extra |
+| `all` | all of the above + the scripted run and the scripted evaluation under three users + custody latency | Linux, root, the `live` extra |
+
+**How long tier `all` takes** depends mostly on the governed tests. On the owner's laptop with 12 CPUs the whole tier took about
+25 minutes, at a commit with 655 governed tests. On the project's 2-CPU virtual machine the 801 governed tests alone
+took 73 minutes as root on 2027-01-02, so allow an hour and a half there.
 
 The output directory (`--out`, default `runs/reproduce-TIME`) gets `reproduction-report.json`,
 `summary.txt` and every regenerated file and log.
@@ -112,7 +116,7 @@ claim holds beyond its "Does not show" column, or that a live language model run
 situations: as root or as an ordinary user, with or without the `live` extra. They hold for Linux with Git
 and `openssl` installed; elsewhere tests may skip, and the run then reports a mismatch. Run from a checkout of your
 own (directly or with `sudo`): two tests clone it, and Git refuses to clone one that belongs to another user. To write both files again
-(Linux, root, `live` extra; about 90 min):
+(Linux, root, `live` extra; at least two and a half hours on the 2-CPU machine):
 
 ```sh
 sudo .venv/bin/python -B scripts/reproduce.py --write-expected
@@ -121,6 +125,26 @@ sudo .venv/bin/python -B scripts/reproduce.py --write-expected
 Do this in every change that adds, removes or renames a test, or that changes which tests skip, and
 review the difference like code: a test that disappears from these files is no longer required. The command
 writes nothing if a test fails or a test file gives no outcome. After a merge conflict take either side, then run it.
+
+**In pieces.** The command makes six passes: the tests without the governed ones in four situations, and the governed ones in two. Where one
+process cannot run for so long, run each pass by itself, in any order, and then merge them:
+
+```sh
+.venv/bin/python scripts/reproduce.py --write-expected --list-passes
+sudo .venv/bin/python -B scripts/reproduce.py --write-expected --pass tests-root+live --out runs/expected   # and so on, each once
+sudo .venv/bin/python -B scripts/reproduce.py --write-expected --merge --out runs/expected
+```
+
+On the 2-CPU machine a pass without the governed tests took a bit over 2 minutes, and the governed one as root 73. Each pass leaves its
+log and, as the last thing it writes, `pass.json`: commit and state of the tree at start and end, interpreter, platform, installed
+packages, times, pytest's exit status and summary line, and the SHA-256 of the log and of the record itself. The merge reads the
+outcomes again from the logs, with the code that the single command uses, and the result is the same byte for
+byte. It writes nothing, and says why, unless all six passes are there and finished normally, were made at the commit that is checked out now, with the
+same interpreter, platform and packages, and the tree was clean for each of them and is clean now. Only the two lists
+themselves may differ. No option turns a check off. To repeat a pass, remove its directory.
+
+**What the merge does not prove.** The digests show damage and careless edits. They are no signature: whoever can write the files
+can also compute the digests again. What counts is that tier `all` then reproduces the lists.
 
 **Which list a test file goes into** follows from the file: if it imports a package of the `live` extra, or calls
 `pytest.importorskip` for one, it goes into `governed_tests.json`, otherwise into `tests.json`. Nothing in `reproduce.py` needs
@@ -133,7 +157,7 @@ The exit codes are the same on other versions, and the result names the version.
 
 | Environment | What was run | Outcome |
 |---|---|---|
-| CPython 3.12, Linux x86_64 | tier `all`, here on 2 CPUs and in the CI job `reproduce` | reproduced |
+| CPython 3.12, Linux x86_64 | tier `all`: in the CI job `reproduce` for every pushed commit, and on the 2-CPU machine before a release | the result belongs to one commit: see the CI run of that commit, or make your own. A commit cannot contain the result of its own run |
 | CPython 3.13.18 and 3.14.6, Linux x86_64, 2 CPUs, run here at `6e26c26` with the locked packages, as root | the complete test suite, 1,288 tests; not the evidence scripts | as on 3.12: 1,287 passed, 1 expected failure, none skipped |
 | CPython 3.14.4, Ubuntu, kernel 7.0, 12 CPUs, run by the repository owner at `416e631` | tier `all` | all evidence steps matched; **2 of 655 governed tests failed**, so `NOT REPRODUCED`. Causes below; that machine has not rerun it since the fixes |
 

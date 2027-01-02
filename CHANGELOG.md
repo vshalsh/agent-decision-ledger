@@ -9,6 +9,8 @@
 - Tests that run steps of the workflow no longer need a `python` command on the system.
 - `reproduce.py` prints Python version, platform and CPU count. Its result names a Python version other than the tested 3.12 and
   the number of skipped tests. Exit codes are unchanged. `REPRODUCING.md` lists the platforms and what was seen on each.
+- `reproduce.py --write-expected` can also run one pass at a time (`--list-passes`, `--pass NAME`), and `--merge` writes the lists
+  only from complete passes of the same commit, clean tree and environment. The single command works as before.
 - The bundles of four paid runs are committed below `evidence/live/`. `scripts/verify_live_evidence.py` without arguments
   checks them, with the code of the commits that made them. It runs no model. An edited file there is named as modified evidence.
 
