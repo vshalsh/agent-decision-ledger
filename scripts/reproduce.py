@@ -827,13 +827,24 @@ def git_root() -> Optional[str]:
 LOCAL_CHANGES = " with local changes"  # how the container wrapper marks a commit
 
 
-def source(out: Optional[Path] = None) -> dict:
-    """Which commit the files are from, and what differs from it. ``out`` is not a difference."""
+def output_problem(out: Path) -> Optional[str]:
+    """In a checkout the output may only go where Git ignores it. Otherwise it would be a change of the tree, and
+    leaving it out of the comparison with the commit would hide whatever else is there."""
+    if git_root() is None or not out.is_relative_to(ROOT):
+        return None
+    relative = out.relative_to(ROOT).as_posix()
+    # A name that no pattern for file names matches: the directory itself must be ignored, and hold no tracked file.
+    if git("check-ignore", "-q", "--", f"{relative}/adl-output-probe") is not None and git(
+            "ls-files", "--", f":(literal){relative}") == "":
+        return None
+    return f"{out} is inside the checkout, but Git does not ignore it. Use a directory below runs/, or one outside"
+
+
+def source() -> dict:
+    """Which commit the files are from, and what differs from it."""
     library = tree_hash(ROOT / "decision_ledger") if (ROOT / "decision_ledger").is_dir() else None
     if git_root() is not None:
-        inside = out is not None and out != ROOT and out.is_relative_to(ROOT)
-        ours = [f":(exclude,literal){out.relative_to(ROOT)}"] if inside else []
-        status = git("status", "--porcelain", "--untracked-files=all", "--", ".", *ours)
+        status = git("status", "--porcelain", "--untracked-files=all", "--", ".")
         return {"commit": git("rev-parse", "HEAD"), "commit_from": "git",
                 "working_tree_clean": None if status is None else status == "",
                 "changed_files": (status or "").splitlines(), "decision_ledger_tree": library}
@@ -1061,9 +1072,9 @@ def now() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
-def tree_state(out: Path) -> dict:
-    """The commit and what differs from it, apart from the manifests, which are about to be written, and ``out``."""
-    here = source(out)
+def tree_state() -> dict:
+    """The commit and what differs from it, apart from the manifests, which are about to be written."""
+    here = source()
     changes = [c for c in here["changed_files"] if not MANIFEST_CHANGE.match(c)]
     return {"commit": here["commit"] if here["commit_from"] == "git" else None,
             "clean": here["working_tree_clean"] is not None and not changes, "changed_files": changes}
@@ -1089,7 +1100,7 @@ def write_pass(out: Path, key: str) -> int:
     if directory.exists():
         print(f"ERROR {directory} exists. Remove it to run this pass again", file=sys.stderr)
         return 2
-    before = tree_state(out)
+    before = tree_state()
     if before["commit"] is None or not before["clean"]:
         print(f"ERROR a pass needs a Git checkout with a clean tree; changed: {before['changed_files']}", file=sys.stderr)
         return 1
@@ -1109,7 +1120,7 @@ def write_pass(out: Path, key: str) -> int:
     log = directory / PASS_LOGS[name]
     problem = pass_problem(step, found)
     record.update(finished_at=now(), seconds=round(time.monotonic() - begun, 1),
-                  tree_at_end=tree_state(out), pytest_exit_code=step["exit_code"], summary_line=step["summary_line"],
+                  tree_at_end=tree_state(), pytest_exit_code=step["exit_code"], summary_line=step["summary_line"],
                   log=log.name, log_sha256=sha256(log.read_bytes()).hexdigest())
     save_record(directory, record)
     after = record["tree_at_end"]
@@ -1159,7 +1170,7 @@ def merge_passes(out: Path) -> int:
     """Write the manifests from recorded passes, if they could as well have been one run at this commit."""
     if code := uncollected():
         return code
-    here = tree_state(out)
+    here = tree_state()
     problems = []
     if here["commit"] is None or not here["clean"]:
         problems.append(f"this is not a Git checkout with a clean tree; changed: {here['changed_files']}")
@@ -1189,7 +1200,7 @@ def merge_passes(out: Path) -> int:
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--tier", choices=(CORE, PRIVILEGED, GOVERNED, ALL), default=CORE)
-    parser.add_argument("--out", type=Path, help="new or empty directory (default: runs/reproduce-TIME)")
+    parser.add_argument("--out", type=Path, help="new or empty directory, below runs/ or outside the checkout (default: runs/reproduce-TIME)")
     parser.add_argument("--kill9-trials", type=int, default=KILL9_TRIALS, metavar="N",
                         help=f"1 to {KILL9_TRIALS} (default); fewer compares only the first N and never exits 0")
     parser.add_argument("--write-expected", action="store_true",
@@ -1210,10 +1221,14 @@ def main(argv: Optional[list[str]] = None) -> int:
         if args.out is None:
             parser.error("--pass and --merge need --out, the same directory for all passes")
         out = args.out.resolve()
+        if problem := output_problem(out):
+            parser.error(problem)
         return write_pass(out, args.only) if args.only else merge_passes(out)
     if not 1 <= args.kill9_trials <= KILL9_TRIALS:
         parser.error(f"--kill9-trials must be between 1 and {KILL9_TRIALS}")
     out = (args.out or ROOT / "runs" / time.strftime("reproduce-%Y%m%dT%H%M%S")).resolve()
+    if problem := output_problem(out):
+        parser.error(problem)
     try:
         out.mkdir(parents=True, exist_ok=True)
         if any(out.iterdir()):
@@ -1230,7 +1245,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                      "Put the checkout and its virtual environment where they can, for example below /srv")
     report: dict = {
         "format": "adl-reproduction-report/1", "tier": args.tier, "result": None, "exit_code": None,
-        "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "source": source(out),
+        "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "source": source(),
         "environment": {"python": platform.python_version(), "platform": platform.platform(),
                         "cpu_count": os.cpu_count(), "euid": os.geteuid() if hasattr(os, "geteuid") else None},
         "not_in_tier": [name for name, _, tiers, _ in STEPS if args.tier not in tiers], "steps": []}
@@ -1243,7 +1258,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             report["steps"].append(execute(ctx, name, title, function))
             print(f"  {report['steps'][-1]['status']}", file=sys.stderr, flush=True)
     report["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    after = source(out)
+    after = source()
     if after != report["source"]:  # edited, or another commit checked out, while the steps ran
         changes = dict.fromkeys([*report["source"]["changed_files"], *after["changed_files"], "changed during the run"])
         report["source"].update(working_tree_clean=False, changed_files=list(changes))

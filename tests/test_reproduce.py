@@ -29,7 +29,7 @@ real_source = reproduce.source
 @pytest.fixture(autouse=True)
 def clean_tree(monkeypatch):
     """The state of this checkout must not decide these tests; those about it replace this."""
-    monkeypatch.setattr(reproduce, "source", lambda out=None: copy.deepcopy(CLEAN))
+    monkeypatch.setattr(reproduce, "source", lambda: copy.deepcopy(CLEAN))
 
 
 def load(relative):
@@ -685,6 +685,36 @@ def test_a_pass_that_is_not_clean_or_not_green_cannot_be_merged(pieces, capsys):
     again("'tests/test_one.py::test_a': 'FAILED'")
 
 
+@pytest.mark.parametrize("place", ["tests", "scripts", "new", ".", ".git/x", "runs_not"])
+def test_the_output_may_not_go_where_it_could_hide_a_change(pieces, monkeypatch, capsys, place):
+    """Once the output directory was left out of the comparison with the commit, and with it every change in it."""
+    test = pieces.root / "tests/test_one.py"
+    test.write_text(test.read_text() + "\n\ndef test_uncommitted():\n    pass\n")
+    before, listing = pieces.manifests(), sorted(pieces.root.rglob("*"))
+    monkeypatch.setattr(reproduce, "STEPS", (("s", "title", ("core",), _matched),))
+    for args in (["--write-expected", "--pass", "tests-root+live"], ["--write-expected", "--merge"],
+                 ["--write-expected"], ["--tier", "core"]):
+        with pytest.raises(SystemExit) as stopped:
+            reproduce.main([*args, "--out", str(pieces.root / place)])
+        assert stopped.value.code == 2 and "Git does not ignore it" in capsys.readouterr().err
+    assert pieces.manifests() == before and sorted(pieces.root.rglob("*")) == listing
+
+
+def test_an_ignored_directory_with_a_tracked_file_is_no_place_for_the_output(pieces, capsys):
+    (pieces.root / "runs").mkdir()
+    (pieces.root / "runs/kept.py").write_text("")
+    assert reproduce.output_problem(pieces.root / "runs/a") is None
+    git(pieces.root, "add", "-f", "runs/kept.py")
+    assert reproduce.output_problem(pieces.root / "runs") and reproduce.output_problem(pieces.root / "runs/a") is None
+    assert reproduce.output_problem(pieces.root.parent / "elsewhere") is None
+
+
+def test_a_change_elsewhere_is_seen_whatever_the_output_directory(tmp_path, monkeypatch, repository):
+    (repository / "decision_ledger/a-b").write_text("edited")
+    code, result, text = run_main(repository, monkeypatch)
+    assert code == 5 and result.startswith("REPRODUCED WITH LOCAL CHANGES") and "M decision_ledger/a-b" in text
+
+
 def test_a_pass_that_is_killed_leaves_no_record(pieces, capsys):
     def killed():
         raise KeyboardInterrupt
@@ -810,6 +840,7 @@ def repository(tmp_path, monkeypatch):
                  "bench/custody/results/kill9.json", "evidence/live/1/evaluation-bundle.tar.gz", "README.md"):
         (tree / name).parent.mkdir(parents=True, exist_ok=True)
         (tree / name).write_text(name)
+    (tree / ".gitignore").write_text("/out/\n")
     (tree / "decision_ledger" / "a.py").chmod(0o755)
     git(tree, "init", "-q")
     git(tree, "add", ".")
