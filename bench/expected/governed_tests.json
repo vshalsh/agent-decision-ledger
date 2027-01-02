@@ -7,6 +7,7 @@
  ],
  "outcomes": {
   "tests/test_governed_refunds.py::test_200_body_that_quotes_the_key_is_redacted": "PASSED",
+  "tests/test_governed_refunds.py::test_a_burst_of_32_clients_loses_no_answer_and_pays_once": "PASSED",
   "tests/test_governed_refunds.py::test_a_killed_process_leaves_reconcilable_evidence[agent-1-SIGKILL]": "PASSED",
   "tests/test_governed_refunds.py::test_a_killed_process_leaves_reconcilable_evidence[agent-4-SIGKILL]": "PASSED",
   "tests/test_governed_refunds.py::test_a_killed_process_leaves_reconcilable_evidence[agent-4-SIGTERM]": "PASSED",
@@ -47,6 +48,9 @@
   "tests/test_governed_refunds.py::test_auditor_token_cannot_act": "PASSED",
   "tests/test_governed_refunds.py::test_bypassing_the_runtime_is_reported_only_by_reconcile": "PASSED",
   "tests/test_governed_refunds.py::test_cannot_refund_another_customers_order": "PASSED",
+  "tests/test_governed_refunds.py::test_client_gives_up_on_a_closed_port_after_a_bounded_number_of_attempts": "PASSED",
+  "tests/test_governed_refunds.py::test_client_never_sends_a_request_twice_if_the_connection_breaks": "PASSED",
+  "tests/test_governed_refunds.py::test_client_waits_for_a_gateway_that_is_not_listening_yet": "PASSED",
   "tests/test_governed_refunds.py::test_custodian_catches_a_rewritten_ledger_that_reconcile_accepts": "PASSED",
   "tests/test_governed_refunds.py::test_denial_is_bound_to_the_state_it_was_given_in": "PASSED",
   "tests/test_governed_refunds.py::test_denial_stays_final_across_restarts_and_a_changed_approver_table[15]": "PASSED",
