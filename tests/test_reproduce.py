@@ -516,6 +516,9 @@ def pieces(tmp_path, monkeypatch, routed):
     routed("decision_ledger/a.py", "")
     routed(".gitignore", "/runs/\n/out*/\n")
     git(tmp_path, "init", "-q")
+    # Git's background maintenance would add and remove lock files below .git while a test lists the tree.
+    git(tmp_path, "config", "maintenance.auto", "false")
+    git(tmp_path, "config", "gc.auto", "0")
     git(tmp_path, "add", ".")
     git(tmp_path, "commit", "-q", "-m", "x")
     monkeypatch.setattr(reproduce, "source", real_source)
