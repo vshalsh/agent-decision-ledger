@@ -1105,6 +1105,28 @@ def test_client_waits_for_a_gateway_that_is_not_listening_yet(standalone, monkey
     (trip,) = client.round_trips
     assert trip["failed_connects"] and set(trip["failed_connects"]) == {"ConnectionRefusedError"}
     assert len(business.statement_log(state / "business.sqlite")) == 1
+    other = {"operation": "policy", "seconds": 0.5}
+    totals = run._round_trips([{"gateway_round_trips": [trip, other]}, {"gateway_round_trips": [other]}])["policy"]
+    assert (totals["count"], totals["failed_connects"]) == (3, len(trip["failed_connects"]))
+    assert "failed_connects" not in run._round_trips([{"gateway_round_trips": [other]}])["policy"]
+
+
+def test_an_error_answer_names_the_failed_connects_before_it(service, monkeypatch):
+    gw, real = service(), http.client.HTTPConnection.connect
+    left = [ConnectionRefusedError(), ConnectionResetError()]
+
+    def connect(self):
+        if left:
+            raise left.pop()
+        return real(self)
+
+    monkeypatch.setattr(http.client.HTTPConnection, "connect", connect)
+    monkeypatch.setattr(gateway_client, "CONNECT_BACKOFF_SECONDS", 0)
+    client = GatewayClient(gw.server.url, "wrong")
+    with pytest.raises(GatewayError, match="answered 401 to policy after 2 failed connects: "):
+        client.policy("T-01", "c")
+    with pytest.raises(GatewayError, match="answered 401 to policy: "):
+        client.policy("T-01", "c")
 
 
 def test_client_gives_up_on_a_closed_port_after_a_bounded_number_of_attempts(monkeypatch):

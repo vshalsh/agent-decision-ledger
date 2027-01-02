@@ -168,11 +168,15 @@ def _git() -> dict:
 
 def _round_trips(cases: list[dict]) -> dict:
     samples: dict[str, list[float]] = {}
+    refused: dict[str, int] = {}
     for case in cases:
         for trip in case["gateway_round_trips"]:
             samples.setdefault(trip["operation"], []).append(trip["seconds"] * 1000)
+            if "failed_connects" in trip:
+                refused[trip["operation"]] = refused.get(trip["operation"], 0) + len(trip["failed_connects"])
     return {name: {"count": len(v), "median_ms": statistics.median(v), "mean_ms": statistics.fmean(v),
-                   "max_ms": max(v)} for name, v in sorted(samples.items())}
+                   "max_ms": max(v), **({"failed_connects": refused[name]} if name in refused else {})}
+            for name, v in sorted(samples.items())}
 
 
 def _case_result(case: dict, result: dict, book: dict) -> dict:

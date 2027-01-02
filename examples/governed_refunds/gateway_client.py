@@ -82,7 +82,8 @@ class GatewayClient:
         except urllib.error.HTTPError as exc:
             with exc:
                 detail = exc.read(MAX_TEXT).decode("ascii", "replace").strip()
-            raise GatewayError(f"gateway answered {exc.code} to {operation}: {detail}") from None
+            after = f" after {len(failures)} failed connects" if failures else ""
+            raise GatewayError(f"gateway answered {exc.code} to {operation}{after}: {detail}") from None
         except (OSError, http.client.HTTPException) as exc:
             phase = f"no connection in {CONNECT_ATTEMPTS} attempts" if len(failures) == CONNECT_ATTEMPTS else \
                 f"not sent again, failed connects before: {len(failures)}"

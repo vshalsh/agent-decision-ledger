@@ -71,8 +71,10 @@ out.
 
 Up to 128 connections can wait while the gateway is busy (fewer if the system's `net.core.somaxconn` is lower).
 The client opens one connection per request. If the connection is turned down, it tries again, at
-most five times within about a second, because nothing has been sent by then; `gateway_round_trips` in `run.json` then has
-`failed_connects`. **A request that may have arrived is never sent again.** A repeated `refund` would not pay twice,
+most five times within about a second, because nothing has been sent by then. What failed stays visible: for a request
+that was answered in the end, `gateway_round_trips` has `failed_connects` in `run.json`, per request and as a count in the totals; for
+any other, the error that ends the run states the number. Neither field nor count is there if nothing failed, and
+`evaluation.json` has only the times. **A request that may have arrived is never sent again.** A repeated `refund` would not pay twice,
 because the idempotency key is the digest of the action, and `lookup`, `policy`, `verdict` and `approval` change no
 business data. But the gateway logs a statement for every request it handles, so a repeat could leave an answer in its log
 that the ledger does not have, which the reconciler reports. The run stops instead.
