@@ -73,6 +73,8 @@ def checkout(tmp_path):
     (root / "examples/governed_refunds/verify_bundle.py").write_text(VERIFIER)
     (root / "tests").mkdir()
     shutil.copy(ROOT / "tests/repeated_payments.py", root / "tests")
+    # As in this repository. The script imports repeated_payments.py, and Python may write its bytecode there.
+    (root / ".gitignore").write_text("__pycache__/\n")
     git(root, "init", "-q")
     git(root, "add", ".")
     git(root, "commit", "-q", "-m", "x")
