@@ -36,6 +36,7 @@
    "user+live": "SKIPPED"
   },
   "tests/test_governed_refunds.py::test_agent_token_cannot_export_or_approve": "PASSED",
+  "tests/test_governed_refunds.py::test_an_error_answer_names_the_failed_connects_before_it": "PASSED",
   "tests/test_governed_refunds.py::test_an_interrupted_run_leaves_reconcilable_evidence[ctrl-c-4]": "PASSED",
   "tests/test_governed_refunds.py::test_an_interrupted_run_leaves_reconcilable_evidence[ctrl-c-9]": "PASSED",
   "tests/test_governed_refunds.py::test_an_interrupted_run_leaves_reconcilable_evidence[sigint-run-4]": "PASSED",
