@@ -38,7 +38,7 @@ open to them, for example a directory below `/srv` that you own; otherwise it st
 
 **How long tier `all` takes** depends mostly on the governed tests. On the owner's laptop with 12 CPUs the whole tier took about
 25 minutes, at a commit with 655 governed tests. On the project's 2-CPU virtual machine the 801 governed tests alone
-took 73 minutes as root on 2027-01-02, so allow an hour and a half there.
+took between 59 and 73 minutes as root on 2027-01-02, so allow an hour and a half there.
 
 The output directory (`--out`, default `runs/reproduce-TIME`) gets `reproduction-report.json`,
 `summary.txt` and every regenerated file and log.
@@ -116,7 +116,7 @@ claim holds beyond its "Does not show" column, or that a live language model run
 situations: as root or as an ordinary user, with or without the `live` extra. They hold for Linux with Git
 and `openssl` installed; elsewhere tests may skip, and the run then reports a mismatch. Run from a checkout of your
 own (directly or with `sudo`): two tests clone it, and Git refuses to clone one that belongs to another user. To write both files again
-(Linux, root, `live` extra; at least two and a half hours on the 2-CPU machine):
+(Linux, root, `live` extra; two to two and a half hours on the 2-CPU machine):
 
 ```sh
 sudo .venv/bin/python -B scripts/reproduce.py --write-expected
@@ -135,7 +135,7 @@ sudo .venv/bin/python -B scripts/reproduce.py --write-expected --pass tests-root
 sudo .venv/bin/python -B scripts/reproduce.py --write-expected --merge --out runs/expected
 ```
 
-On the 2-CPU machine a pass without the governed tests took a bit over 2 minutes, and the governed one as root 73. Each pass leaves its
+On the 2-CPU machine a pass without the governed tests took a bit over 2 minutes, and a governed one about an hour, once 73 minutes. Each pass leaves its
 log and, as the last thing it writes, `pass.json`: commit and state of the tree at start and end, interpreter, platform, installed
 packages, times, pytest's exit status and summary line, and the SHA-256 of the log and of the record itself. The merge reads the
 outcomes again from the logs, with the code that the single command uses, and the result is the same byte for
