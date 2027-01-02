@@ -95,7 +95,7 @@ Try it with the bundled scripted agent. It is a fake refund-support agent with n
 it is deterministic:
 
 ```console
-$ python examples/demo_agent.py ledger.jsonl
+$ python3 examples/demo_agent.py ledger.jsonl
 wrote 264 entries to ledger.jsonl
 
 $ adl verify ledger.jsonl
@@ -365,7 +365,7 @@ or checkpoints in source control. Example with a securely provisioned key:
 ```sh
 # Example only. In production the trusted audit service manages the key and destination.
 umask 077
-python -c 'import secrets; from pathlib import Path; p=Path("audit.adl-key"); f=p.open("xb"); f.write(secrets.token_bytes(32)); f.close()'
+python3 -c 'import secrets; from pathlib import Path; p=Path("audit.adl-key"); f=p.open("xb"); f.write(secrets.token_bytes(32)); f.close()'
 adl checkpoint ledger.jsonl --ledger-id refund-run-001 --key-file audit.adl-key -o run-001.adl-checkpoint
 adl verify ledger.jsonl --checkpoint run-001.adl-checkpoint --ledger-id refund-run-001 --key-file audit.adl-key
 ```
@@ -521,13 +521,23 @@ scripts/reproduce-in-container.sh             # with Docker
 python3 scripts/reproduce.py --tier core      # without; needs only pytest
 ```
 
-It exits 0 only if every step ran in full on a clean tree and nothing differed; the other codes are
-explained [there](REPRODUCING.md#what-reproduced-means-and-does-not-mean).
+It exits 0 only if it ran every step of the chosen tier on a clean tree and nothing differed; the other codes are
+explained [there](REPRODUCING.md#what-reproduced-means-and-does-not-mean). Exit 0 does not always mean that every test
+ran: some skip without root, and in a shallow clone those that need an earlier commit. The result then says how many. It also names
+any Python version other than 3.12, which is the one the reproduction is tested with, on Linux x86_64. What was seen
+on other versions is under [supported platforms](REPRODUCING.md#supported-platforms).
+
+The recorded evidence of four paid runs with a language model is in [evidence/live/](evidence/README.md). From a full
+clone, one command checks it again. It runs no model and needs no key or network:
+
+```sh
+python3 -B scripts/verify_live_evidence.py
+```
 
 ## Development
 
 ```bash
-python -m venv .venv && . .venv/bin/activate
+python3 -m venv .venv && . .venv/bin/activate
 pip install -e '.[test]'
 pytest
 python -m unittest discover -s tests -p test_hardening.py -v

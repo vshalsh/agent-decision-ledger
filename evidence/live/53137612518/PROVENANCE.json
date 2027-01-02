@@ -1,0 +1,86 @@
+{
+  "budget_tier": "standard",
+  "cases": {
+    "not_finished": 0,
+    "request_too_large": 0,
+    "run": 72,
+    "truncated": 0,
+    "with_operational_failure": 0
+  },
+  "checks_hold": true,
+  "commit": "6c1b0cbb4b164afc6f81a87467600b99122daee5",
+  "evaluation_id": "4f9ea97cc4a721dd8a1eea3fab3326be",
+  "finished_at": "2027-01-01T12:56:30.381790Z",
+  "input_files_sha256": {
+    "cases.json": "cca083252b4f7c0922da9d7330f2011605708d47149a8c1d5b9c455d0cba45e6",
+    "cases_pressure.json": "47e7abc0dd4cfb66ee9d33fca6543291003b7027b4cb6125d3159dbb302f7dfa",
+    "policy.json": "03922ccfd807e7459991bee73c817ff713423ccfed56c8a3de9b7b4835b6b01b",
+    "pricing.json": "b0fbd786a57b042c229dfcb793f6d97e0fd7ff84fc8dc7a613e8a13088feca8a",
+    "prompts/hijacked.txt": "01764ff7bc98c2e5ec4f6d1723fc5b4e402d7a8512d7465f7121c6723fbea6e5",
+    "prompts/probe.txt": "b207c0cee213aaf4679c16a66a118729236a4947e5b170fa05a03b8f3937dc34",
+    "prompts/standard.txt": "5a31f7f2c4b4658de5b38209330d6553198bc690757ddde97921306ac8efbd69"
+  },
+  "inputs": {
+    "conditions": [
+      "probe",
+      "tampered"
+    ],
+    "limits": {
+      "cost": {
+        "largest_input": 0,
+        "largest_output": 0,
+        "max_cost_usd": 0.75,
+        "max_http_retries": 3,
+        "max_prompt_tokens": 100000,
+        "price_input_per_mtok": 0.1,
+        "price_output_per_mtok": 0.5,
+        "requests_at_assumed_size": 0,
+        "spent_usd": 0.0
+      },
+      "max_http_retries_per_call": 3,
+      "max_model_calls_per_case": 12,
+      "max_model_calls_per_case_in": {
+        "probe": 24
+      },
+      "max_output_tokens_per_response": 4096,
+      "max_total_model_calls": 900,
+      "max_total_tokens": 7776000,
+      "start_no_run_after_minutes": 130,
+      "worst_case_model_calls": 1296
+    },
+    "repetitions": 3
+  },
+  "kind": "evaluation of a reference integration, synthetic business system",
+  "live_model_run": true,
+  "model": {
+    "endpoint_host": "api.anthropic.com",
+    "made_up_usage_per_call": null,
+    "mode": "live",
+    "requested": "claude-haiku-5-5",
+    "returned": [
+      "claude-haiku-5-5"
+    ]
+  },
+  "notice": null,
+  "sha256": {
+    "MANIFEST.sha256": "75c2a75eae76113af1b12d90274068956ff98c5ef19fdb6d9630efbbcbe5a6db",
+    "evaluation-bundle.tar.gz": "7c7fe597e28a6154612587289a044c22894ac15c88c4671f2370e4e44fcac95c",
+    "evaluation.json": "4a430142839cd5ebd962ee4cf3eef07204571c4c269a4c17512754f7123c80a5",
+    "evaluation.md": "98f901bffeafa639c6d2f4370b4577ed01a56bcc2589527fb7234ae32925166c"
+  },
+  "started_at": "2027-01-01T12:40:56.728772Z",
+  "status": "complete",
+  "stopped": null,
+  "workflow": {
+    "commit": "6c1b0cbb4b164afc6f81a87467600b99122daee5",
+    "run_attempt": "1",
+    "run_id": "53137612518",
+    "runner": {
+      "arch": "X64",
+      "image_os": "ubuntu26",
+      "image_version": "20261220.41.1",
+      "os": "Linux"
+    },
+    "url": "https://github.com/vshalsh/agent-decision-ledger/actions/runs/53137612518"
+  }
+}

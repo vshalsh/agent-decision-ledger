@@ -69,6 +69,16 @@ check or make this HMAC. The gateway keeps its own copy, in the same transaction
 refund it describes, so the reconciler finds answers that the agent altered, invented or left
 out.
 
+Up to 128 connections can wait while the gateway is busy (fewer if the system's `net.core.somaxconn` is lower).
+The client opens one connection per request. If the connection is turned down, it tries again, at
+most five times within about a second, because nothing has been sent by then. What failed stays visible: for a request
+that was answered in the end, `gateway_round_trips` has `failed_connects` in `run.json`, per request and as a count in the totals; for
+any other, the error that ends the run states the number. Neither field nor count is there if nothing failed, and
+`evaluation.json` has only the times. **A request that may have arrived is never sent again.** A repeated `refund` would not pay twice,
+because the idempotency key is the digest of the action, and `lookup`, `policy`, `verdict` and `approval` change no
+business data. But the gateway logs a statement for every request it handles, so a repeat could leave an answer in its log
+that the ledger does not have, which the reconciler reports. The run stops instead.
+
 One gateway service at a time can use a state directory: it holds an exclusive lock on it
 until it exits. Before serving it rolls back a transaction that a killed predecessor left half
 written, and it reads earlier denials back from its log, so that a denial stays final for the
@@ -106,6 +116,7 @@ which no later request could carry, by U+FFFD.
 From the root of a checkout, with Python 3.11 or later:
 
 ```sh
+python3 -m venv .venv && . .venv/bin/activate
 pip install -e '.[live]'
 
 # offline, no language model

@@ -14,7 +14,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-        python: ['3.10', '3.11', '3.12', '3.13']
+        python: ['3.10', '3.11', '3.12', '3.13', '3.14']
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -92,6 +92,26 @@ jobs:
           sudo env "PATH=$PATH" "LD_LIBRARY_PATH=$LD_LIBRARY_PATH" ADL_REQUIRE_PRIVSEP=1
           "$(which python)" -B -m pytest -q -p no:cacheprovider tests/test_live_evaluation.py tests/test_live_evaluation_smoke.py
           -k "separate_users or scripted_matrix"
+      - name: Tests of workflow steps with no `python` command on the system
+        run: |
+          # A PATH with every command of this one except `python`, as on a stock Ubuntu.
+          shim="$RUNNER_TEMP/without-python"
+          mkdir "$shim"
+          IFS=: read -ra directories <<< "$PATH"
+          for directory in "${directories[@]}"; do
+            for file in "$directory"/*; do
+              name=${file##*/}
+              [ "$name" = python ] || [ -e "$shim/$name" ] || [ -L "$shim/$name" ] || ln -s "$file" "$shim/$name"
+            done
+          done
+          interpreter=$(command -v python)
+          if PATH="$shim" command -v python; then echo "python is still on PATH"; exit 1; fi
+          env PATH="$shim" "$interpreter" -B -m pytest -q -rs -p no:cacheprovider \
+            tests/test_live_workflow.py tests/test_live_evaluation.py tests/test_live_evaluation_smoke.py \
+            tests/test_redteam_conditions.py tests/test_redteam_conditions_smoke.py \
+            -k "workflow or the_search_releases or console_tail or cleanup_step"
+      - name: Recorded evidence of the paid runs (no model; needs the whole history)
+        run: python -B scripts/verify_live_evidence.py
       - name: Scripted run under three user ids
         run: >-
           sudo env "PATH=$PATH" "LD_LIBRARY_PATH=$LD_LIBRARY_PATH"
@@ -113,6 +133,35 @@ jobs:
             !${{ runner.temp }}/scripted-run/keys/**
           if-no-files-found: warn
 
+  # The same tests on the newer versions, with the locked packages. The job above stays on 3.12.
+  governed-refunds-newer:
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.13', '3.14']
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0  # test_redteam_conditions.py compares with the commit of the paid runs
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install the locked dependencies
+        run: |
+          python -m pip install --require-hashes --only-binary :all: -r requirements/test.lock -r requirements/live.lock
+          python -m pip install -e . --no-deps
+      - name: Governed refunds tests (scripted model, no language model)
+        run: python -m pytest -q -rsx tests/test_governed_refunds.py tests/test_governed_refunds_smoke.py tests/test_live_workflow.py tests/test_live_evaluation_smoke.py tests/test_live_evaluation.py tests/test_redteam_conditions_smoke.py tests/test_redteam_conditions.py
+      - name: Root-only tests (separate users; must not skip)
+        run: >-
+          sudo env "PATH=$PATH" "LD_LIBRARY_PATH=$LD_LIBRARY_PATH" ADL_REQUIRE_PRIVSEP=1
+          "$(which python)" -B -m pytest -q -p no:cacheprovider tests/test_governed_refunds.py
+          tests/test_live_evaluation.py tests/test_live_evaluation_smoke.py
+          -k "separate_users or memory_holds_no_key or scripted_matrix"
+
   # Reruns the committed evidence and fails if a compared field differs (REPRODUCING.md).
   reproduce:
     runs-on: ubuntu-latest
@@ -126,6 +175,10 @@ jobs:
           fetch-depth: 0  # four tests use the commit of the paid runs; without it they skip
       - name: In the container, tier governed
         run: scripts/reproduce-in-container.sh governed "$RUNNER_TEMP/reproduction-container"
+      # The wrapper's last line is RESULT with the number of skipped tests. This names them.
+      - name: What the container run did not run
+        if: ${{ !cancelled() }}
+        run: grep -E '^Reproduction, |not compared|SKIPPED' "$RUNNER_TEMP/reproduction-container/summary.txt"
       - uses: actions/setup-python@v5
         if: ${{ !cancelled() }}
         with:

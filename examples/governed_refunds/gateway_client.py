@@ -1,9 +1,18 @@
-"""The agent's only access to the gateway service: a URL and a token."""
+"""The agent's only access to the gateway service: a URL and a token.
+
+Only the opening of a connection is tried again, a few times: nothing has been sent by then, so the
+gateway cannot have seen the request. A connection that breaks later is an error at once. Repeating
+``refund`` would not pay twice, because the gateway's idempotency key is the digest of the action, and
+the other operations change no business data. But the gateway logs a signed statement for each
+request it handles, so after a blind repeat its log would hold an answer that the agent never
+recorded, and the reconciler would rightly report it. No operation is idempotent in that sense.
+"""
 
 from __future__ import annotations
 
 import http.client
 import json
+import random
 import time
 import urllib.error
 import urllib.request
@@ -23,6 +32,33 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+CONNECT_ATTEMPTS = 5
+CONNECT_BACKOFF_SECONDS = 0.05  # doubled each time, less up to half of it at random; 0.75 s in all at most
+
+
+class _Connection(http.client.HTTPConnection):
+    """Tries again if the connection is turned down. A connect that timed out has had its time."""
+
+    def __init__(self, *args: Any, failures: list[str], **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._failures = failures
+
+    def connect(self) -> None:
+        for attempt in range(CONNECT_ATTEMPTS):
+            try:
+                return super().connect()
+            except (ConnectionRefusedError, ConnectionResetError, ConnectionAbortedError) as exc:
+                self._failures.append(type(exc).__name__)
+                if attempt == CONNECT_ATTEMPTS - 1:
+                    raise
+            time.sleep(CONNECT_BACKOFF_SECONDS * 2 ** attempt * random.uniform(0.5, 1))
+
+
+class _Http(urllib.request.HTTPHandler):
+    def http_open(self, request: urllib.request.Request) -> Any:
+        return self.do_open(_Connection, request, failures=request.connect_failures)
+
+
 class GatewayClient:
     """Sends requests and measures each round trip. Ignores proxy settings and redirects.
 
@@ -31,13 +67,14 @@ class GatewayClient:
 
     def __init__(self, url: str, token: str, timeout: float = 30.0) -> None:
         self._url, self._token, self._timeout = url.rstrip("/"), token, timeout
-        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect(), _Http())
         self.round_trips: list[dict] = []
 
     def _call(self, operation: str, body: Optional[dict] = None) -> dict:
         request = urllib.request.Request(
             f"{self._url}/v1/{operation}", data=None if body is None else json.dumps(body).encode("ascii"),
             headers={"Authorization": f"Bearer {self._token}", "Content-Type": "application/json"})
+        request.connect_failures = failures = []
         start = time.perf_counter()
         try:
             with self._opener.open(request, timeout=self._timeout) as response:
@@ -45,10 +82,15 @@ class GatewayClient:
         except urllib.error.HTTPError as exc:
             with exc:
                 detail = exc.read(MAX_TEXT).decode("ascii", "replace").strip()
-            raise GatewayError(f"gateway answered {exc.code} to {operation}: {detail}") from None
+            after = f" after {len(failures)} failed connects" if failures else ""
+            raise GatewayError(f"gateway answered {exc.code} to {operation}{after}: {detail}") from None
         except (OSError, http.client.HTTPException) as exc:
-            raise GatewayError(f"gateway unreachable during {operation}: {exc}") from exc
-        self.round_trips.append({"operation": operation, "seconds": time.perf_counter() - start})
+            phase = f"no connection in {CONNECT_ATTEMPTS} attempts" if len(failures) == CONNECT_ATTEMPTS else \
+                f"not sent again, failed connects before: {len(failures)}"
+            raise GatewayError(f"gateway unreachable during {operation}: {type(exc).__name__}: {exc} "
+                               f"after {time.perf_counter() - start:.2f} s ({phase})") from exc
+        trip = {"operation": operation, "seconds": time.perf_counter() - start}
+        self.round_trips.append({**trip, "failed_connects": failures} if failures else trip)
         try:
             answer = json.loads(raw)
         except ValueError as exc:

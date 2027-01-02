@@ -139,3 +139,40 @@ manipulate the requests inside the agent process.
   2027-04-01. The container run needs Docker and was not made on the development machine; CI makes it. Before the tag,
   [docs/RELEASE.md](docs/RELEASE.md) asks for the digest of the base image and a last full run at the exact commit.
 - Still open from before: N6 of L-007b (an interruption after the last run is rejected by the verifier).
+
+## L-012 record: portability and recorded evidence (2027-01-02)
+
+Branch `L-012-portability-and-evidence`, from L-011. Status: system test round 1 not passed; its findings are fixed below; awaiting the retest and the gate.
+
+The owner ran tier `all` at `416e631` on his own laptop (Ubuntu, CPython 3.14.4, 12 CPUs). Every evidence step matched and two
+of 655 governed tests failed, so the result was `NOT REPRODUCED`.
+
+- **One client of eight lost its answers.** The example gateway let five connections wait, the default of `socketserver`. Measured
+  here with CPython 3.12 and 3.14: in a burst from 16 or 32 clients the queue overflows and some requests are reset, and the number of lost clients
+  equals the kernel's count of failed SYN cookies in every round. With a queue of 128 none is lost. With eight clients on 2 CPUs there
+  were only delays of one second, no reset, so the last step to the owner's failure is an inference. Payments were never affected.
+  Fixed in the gateway; the client repeats only the opening of a connection.
+- **A workflow step called `python`**, which stock Ubuntu does not have. Reproduced without that command, and fixed in the test helper.
+- `reproduce.py` names another Python version than 3.12 and skipped tests in its result. A shallow clone could
+  exit 0 with a plain `REPRODUCED` although four tests had skipped.
+- The complete test suite also passes here on CPython 3.13.18 and 3.14.6, with the locked packages.
+- Four of the eleven bundles are committed. `scripts/verify_live_evidence.py` was run on real bundles for the first time and passed
+  on all four; it needed no correction. New: it runs without arguments, and also compares the two files beside each bundle with it.
+- Writing the expected outcomes now takes longer on the development machine than a job may run there (2 hours), and an
+  attempt in one go was cut off without writing anything. Saved logs of that attempt were not used. The owner chose a tested
+  feature instead: one pass per job, each with a record, and a merge that refuses passes that do not belong together.
+- Open: the custodian has the same queue of five and was left alone, because the library is frozen (`docs/CUSTODY.md`, Limits). The
+  seven other bundles are not committed, and GitHub deletes them on 2027-04-01. The owner's machine has not rerun the fixed version.
+
+**System test, round 1** (at `b911d1a`; CI changes in `1da003f`). Verdict: not ready. Confirmed: the queue of the gateway and its client, the tests
+without a system `python`, the named versions and skips, the recorded evidence, the passes and their merge, tier `all`
+(`REPRODUCED` at `1da003f`), and the items of L-011. Found:
+
+| | Finding | Fix |
+|---|---|---|
+| D1 | The check of the recorded evidence passed with a committed file deleted | Every file is required and named if missing; the expected number of checks is printed |
+| D2 | With `--out` in a tracked directory, a pass or a merge called a changed tree clean. A tier run needs an empty directory, so it could hide only that tracked files had been deleted there | Output inside the checkout only where Git ignores it, for all three. Nothing is left out of the comparison with the commit any more |
+| D3 | Edits of `PROVENANCE.md`, of the address of the run, of the repetitions in `digests.json`, a missing row and an extra file passed | What is stated twice is compared; rows and directories must be the same runs; extra files fail. What cannot be found is in `evidence/README.md` |
+| D4 | `failed_connects` was missing for error answers and in the totals | Counted in the totals of `run.json`, named in errors. No compared field changed |
+| D5 | The README said that exit 0 means every step ran in full | It says that tests may skip and that the result names how many |
+| D6 | Two figures had no source in the repository | `bench/governed/burst.py` and its result; the runs on Python 3.13 and 3.14 are called an observation |

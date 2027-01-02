@@ -13,3 +13,5 @@ dist
 **/*.adl-key
 **/*.adl-checkpoint
 .adl-private
+# The recorded live evidence. Checking it needs the history, which is not in the image either.
+evidence/live/[0-9]*
