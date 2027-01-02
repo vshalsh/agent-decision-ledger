@@ -6,6 +6,8 @@
     sudo ... python3 scripts/reproduce.py --tier privileged   # core + two-user run (Linux, root)
     sudo ... python3 scripts/reproduce.py --tier all          # everything, and the latency run
     sudo ... python3 scripts/reproduce.py --write-expected    # maintainers: bench/expected/
+    sudo ... python3 scripts/reproduce.py --write-expected --pass NAME --out DIR   # the same in pieces:
+    sudo ... python3 scripts/reproduce.py --write-expected --merge --out DIR       # each pass, then merge
 
 Each step writes into a fresh output directory; committed files are only read. Every field of
 a regenerated result must equal the committed one, unless SPECS below names the field as
@@ -31,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import importlib.metadata
 import importlib.util
 import json
 import math
@@ -489,6 +492,11 @@ def pytest(ctx: Context, step: dict, name: str, *args: str) -> dict[str, str]:
                 "[safe]\n" + "".join(f"\tdirectory = {json.dumps(path)}\n" for path in trusted), encoding="utf-8")
         _, log = ctx.run(step, name, "-m", "pytest", "-v", "-rs", "-p", "no:cacheprovider", *args,
                          timeout=7200, COLUMNS="200", PYTEST_DEBUG_TEMPROOT=temporary, **env)
+    return read_log(step, log)
+
+
+def read_log(step: dict, log: str) -> dict[str, str]:
+    """The outcome of every test in a log of pytest, with the check that none is missing."""
     found = outcomes(log)
     lines = log.strip().splitlines()
     step["summary_line"] = lines[-1].strip("= ") if lines else ""
@@ -503,6 +511,10 @@ def pytest(ctx: Context, step: dict, name: str, *args: str) -> dict[str, str]:
 # Outcomes that a manifest may hold. A failing test is never an expected one.
 EXPECTED_OUTCOMES = {"PASSED", "SKIPPED", "XFAIL"}
 PROFILES = ("root+live", "user+live", "root+nolive", "user+nolive")
+PASS_LOGS = {"tests": "pytest_suite.txt", "governed_tests": "pytest_governed.txt"}
+# What --write-expected runs: pass -> (step, profile). Without the `live` extra the governed step is skipped.
+PASSES = {f"{name}-{selected}": (name, selected) for selected in PROFILES for name in PASS_LOGS
+          if name == "tests" or selected.endswith("+live")}
 
 
 def profile(ctx: Context) -> str:
@@ -618,11 +630,11 @@ def check_files(step: dict) -> None:
 
 
 def run_tests(ctx: Context, step: dict) -> dict[str, str]:
-    return pytest(ctx, step, "pytest_suite.txt", "tests", *(f"--ignore={f}" for f in governed_files()))
+    return pytest(ctx, step, PASS_LOGS["tests"], "tests", *(f"--ignore={f}" for f in governed_files()))
 
 
 def run_governed_tests(ctx: Context, step: dict) -> dict[str, str]:
-    return pytest(ctx, step, "pytest_governed.txt", *governed_files())
+    return pytest(ctx, step, PASS_LOGS["governed_tests"], *governed_files())
 
 
 def tests(ctx: Context, step: dict) -> None:
@@ -953,45 +965,59 @@ PathFinder.find_spec = classmethod(lambda cls, name, path=None, target=None:
 """
 
 
-def write_expected(out: Path) -> int:
-    """Run both test steps as root and as an ordinary user, with and without the `live` extra."""
+def cannot_write_expected() -> int:
+    """0, or the exit code after saying why the passes cannot run here."""
     if platform.system() != "Linux" or os.geteuid() != 0 or missing("pytest", *LIVE_MODULES):
         print("ERROR --write-expected needs Linux, root, pytest and the `live` extra", file=sys.stderr)
         return 2
+    return uncollected()
+
+
+def uncollected() -> int:
     if uncollected_files():
         print(f"ERROR pytest does not collect these files, but they define tests: {uncollected_files()}", file=sys.stderr)
         return 1
-    blocked = out / "without-live"
-    blocked.mkdir()
-    (blocked / "sitecustomize.py").write_text(WITHOUT_LIVE, encoding="utf-8")
-    user = int(os.environ.get("SUDO_UID", 0)) or 65534  # whoever called sudo, or nobody
-    runs: dict[str, dict[str, dict[str, str]]] = {"tests": {}, "governed_tests": {}}
-    for selected in PROFILES:
-        for name, function in (("tests", run_tests), ("governed_tests", run_governed_tests)):
-            if name == "governed_tests" and selected.endswith("+nolive"):
-                continue  # the step is skipped there
-            directory = out / f"{name}-{selected}"
-            directory.mkdir()
-            ctx = Context(directory, KILL9_TRIALS)
-            ctx.root, ctx.live = selected.startswith("root"), selected.endswith("+live")
-            if not ctx.root:
-                # A login's environment: root's may point to files that only root can read.
-                ctx.user = user
-                ctx.env = {k: v for k, v in ctx.env.items()
-                           if k in ("PATH", "LANG", "PYTHONPATH", "PYTHONDONTWRITEBYTECODE", "NO_COLOR")}
-            if not ctx.live:
-                ctx.env["PYTHONPATH"] = os.pathsep.join([str(blocked), ctx.env["PYTHONPATH"]])
-            print(f"running {name} as {selected}", file=sys.stderr, flush=True)
-            step: dict = {}
-            found = function(ctx, step)
-            print(f"  {step['summary_line']}", *step["skipped_tests"], sep="\n  ", file=sys.stderr, flush=True)
-            unexpected = {t: o for t, o in found.items() if o not in EXPECTED_OUTCOMES}
-            if unexpected or "failure" in step or not all(c["passed"] for c in step["checks"]):
-                why = unexpected or step.get("failure") or [c for c in step["checks"] if not c["passed"]]
-                print(f"ERROR nothing written; see {directory}: {why}", file=sys.stderr)
-                return 1
-            runs[name][selected] = found
-    seen = {test.split("::")[0] for by_profile in runs.values() for found in by_profile.values() for test in found}
+    return 0
+
+
+def pass_user() -> int:
+    return int(os.environ.get("SUDO_UID", 0)) or 65534  # whoever called sudo, or nobody
+
+
+def run_pass(directory: Path, name: str, selected: str) -> tuple[dict, dict[str, str]]:
+    """One test step under one profile, in a new directory."""
+    directory.mkdir()
+    ctx = Context(directory, KILL9_TRIALS)
+    ctx.root, ctx.live = selected.startswith("root"), selected.endswith("+live")
+    if not ctx.root:
+        # A login's environment: root's may point to files that only root can read.
+        ctx.user = pass_user()
+        ctx.env = {k: v for k, v in ctx.env.items()
+                   if k in ("PATH", "LANG", "PYTHONPATH", "PYTHONDONTWRITEBYTECODE", "NO_COLOR")}
+    if not ctx.live:
+        blocked = directory / "without-live"
+        blocked.mkdir()
+        (blocked / "sitecustomize.py").write_text(WITHOUT_LIVE, encoding="utf-8")
+        ctx.env["PYTHONPATH"] = os.pathsep.join([str(blocked), ctx.env["PYTHONPATH"]])
+    print(f"running {name} as {selected}", file=sys.stderr, flush=True)
+    step: dict = {}
+    found = (run_tests if name == "tests" else run_governed_tests)(ctx, step)
+    print(f"  {step['summary_line']}", *step["skipped_tests"], sep="\n  ", file=sys.stderr, flush=True)
+    return step, found
+
+
+def pass_problem(step: dict, found: dict[str, str]) -> Any:
+    """Why the outcomes of a pass cannot become expected ones, or something false."""
+    return {t: o for t, o in found.items() if o not in EXPECTED_OUTCOMES} or step.get("failure") or \
+        [c for c in step["checks"] if not c["passed"]]
+
+
+def write_manifests(results: dict[str, dict[str, str]]) -> int:
+    """Write bench/expected/ from the outcomes of all passes."""
+    runs: dict[str, dict[str, dict[str, str]]] = {name: {} for name in PASS_LOGS}
+    for key, (name, selected) in PASSES.items():
+        runs[name][selected] = results[key]
+    seen = {test.split("::")[0] for found in results.values() for test in found}
     if set(test_files()) - seen:
         print(f"ERROR nothing written; no outcome from {sorted(set(test_files()) - seen)}", file=sys.stderr)
         return 1
@@ -1011,6 +1037,155 @@ def write_expected(out: Path) -> int:
     return 0
 
 
+def write_expected(out: Path) -> int:
+    """Run both test steps as root and as an ordinary user, with and without the `live` extra."""
+    if code := cannot_write_expected():
+        return code
+    results = {}
+    for key, (name, selected) in PASSES.items():
+        step, results[key] = run_pass(out / key, name, selected)
+        if why := pass_problem(step, results[key]):
+            print(f"ERROR nothing written; see {out / key}: {why}", file=sys.stderr)
+            return 1
+    return write_manifests(results)
+
+
+# The same in pieces. Each pass leaves its log and a record of the circumstances, which the merge compares,
+# because nothing else makes sure that all passes were about the same files and the same interpreter.
+RECORD = "pass.json"
+RECORD_FORMAT = "adl-expected-pass/1"
+MANIFEST_CHANGE = re.compile(rf"^.. {EXPECTED}/({'|'.join(PASS_LOGS)})\.json$")
+
+
+def now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def tree_state(out: Path) -> dict:
+    """The commit and what differs from it, apart from the manifests, which are about to be written, and ``out``."""
+    here = source(out)
+    changes = [c for c in here["changed_files"] if not MANIFEST_CHANGE.match(c)]
+    return {"commit": here["commit"] if here["commit_from"] == "git" else None,
+            "clean": here["working_tree_clean"] is not None and not changes, "changed_files": changes}
+
+
+def record_digest(record: dict) -> str:
+    """Shows an edit or damage. It is no signature: whoever computes it again can write any record."""
+    content = {k: v for k, v in record.items() if k != "sha256"}
+    return sha256(json.dumps(content, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def save_record(directory: Path, record: dict) -> None:
+    temporary = directory / (RECORD + ".new")
+    temporary.write_text(json.dumps({**record, "sha256": record_digest(record)}, indent=1) + "\n", encoding="utf-8")
+    temporary.replace(directory / RECORD)
+
+
+def write_pass(out: Path, key: str) -> int:
+    """Run one pass and record it. It counts only after --merge has accepted all of them."""
+    if code := cannot_write_expected():
+        return code
+    directory = out / key
+    if directory.exists():
+        print(f"ERROR {directory} exists. Remove it to run this pass again", file=sys.stderr)
+        return 2
+    before = tree_state(out)
+    if before["commit"] is None or not before["clean"]:
+        print(f"ERROR a pass needs a Git checkout with a clean tree; changed: {before['changed_files']}", file=sys.stderr)
+        return 1
+    packages = sorted({f"{d.metadata['Name']}=={d.version}" for d in importlib.metadata.distributions()})
+    record = {"format": RECORD_FORMAT, "pass": key, "started_at": now(),
+              "tree_at_start": before,
+              "environment": {"python": platform.python_version(), "executable": sys.executable,
+                              "platform": platform.platform(), "packages": packages, "ordinary_user": pass_user()}}
+    name, selected = PASSES[key]
+    begun = time.monotonic()
+    out.mkdir(parents=True, exist_ok=True)
+    try:
+        step, found = run_pass(directory, name, selected)
+    except Failed as exc:
+        print(f"ERROR {key}: {exc}", file=sys.stderr)
+        return 1
+    log = directory / PASS_LOGS[name]
+    problem = pass_problem(step, found)
+    record.update(finished_at=now(), seconds=round(time.monotonic() - begun, 1),
+                  tree_at_end=tree_state(out), pytest_exit_code=step["exit_code"], summary_line=step["summary_line"],
+                  log=log.name, log_sha256=sha256(log.read_bytes()).hexdigest())
+    save_record(directory, record)
+    after = record["tree_at_end"]
+    if not problem and after != before:
+        problem = f"commit or files changed during the pass: {after}"
+    if problem:
+        print(f"ERROR {key} cannot be merged; see {directory}: {problem}", file=sys.stderr)
+        return 1
+    print(f"finished {key} at {before['commit']} in {record['seconds']} s: {step['summary_line']}")
+    return 0
+
+
+def read_pass(out: Path, key: str) -> tuple[Optional[dict], dict[str, str], list[str]]:
+    """The record of a pass, its outcomes, read again from its log, and why it cannot be used."""
+    directory = out / key
+    if not (directory / RECORD).is_file():
+        # The record is the last thing that a pass writes.
+        return None, {}, ["started, but did not finish" if directory.exists() else "missing"]
+    try:
+        record = load((directory / RECORD).read_text(encoding="utf-8"), RECORD)
+        if record["sha256"] != record_digest(record):
+            return None, {}, [f"{RECORD} does not have its own digest; it was edited or damaged"]
+        if [record["format"], record["pass"]] != [RECORD_FORMAT, key]:
+            return None, {}, [f"{RECORD} is not the record of this pass"]
+        name, _ = PASSES[key]
+        raw = (directory / PASS_LOGS[name]).read_bytes()
+        problems = [f"the tree was not clean at the {when} of the pass: {state['changed_files']}"
+                    for when in ("start", "end") if (state := record[f"tree_at_{when}"])["clean"] is not True]
+        if record["tree_at_start"]["commit"] != record["tree_at_end"]["commit"]:
+            problems.append("another commit was checked out during the pass")
+        if record["log_sha256"] != sha256(raw).hexdigest():
+            return record, {}, [*problems, f"{PASS_LOGS[name]} is not the log that was recorded"]
+        step: dict = {}
+        found = read_log(step, raw.decode("utf-8", errors="replace"))
+        if record["pytest_exit_code"] != 0:
+            problems.append(f"pytest exited {record['pytest_exit_code']}")
+        if record["summary_line"] != step["summary_line"]:
+            problems.append("the summary line of the record is not that of the log")
+        if why := pass_problem(step, found):
+            problems.append(str(why))
+        return record, found, problems
+    except (Failed, OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        return None, {}, [f"cannot be read: {type(exc).__name__}: {exc}"]
+
+
+def merge_passes(out: Path) -> int:
+    """Write the manifests from recorded passes, if they could as well have been one run at this commit."""
+    if code := uncollected():
+        return code
+    here = tree_state(out)
+    problems = []
+    if here["commit"] is None or not here["clean"]:
+        problems.append(f"this is not a Git checkout with a clean tree; changed: {here['changed_files']}")
+    records, results = {}, {}
+    for key in PASSES:
+        record, results[key], why = read_pass(out, key)
+        problems += [f"{key}: {text}" for text in why]
+        if record is None:
+            continue
+        records[key] = record
+        if record["tree_at_start"]["commit"] != here["commit"]:
+            problems.append(f"{key}: made at commit {record['tree_at_start']['commit']}, this is {here['commit']}")
+    for key, record in records.items():
+        first, reference = next(iter(records.items()))
+        problems += [f"{key}: another {field} than {first}: {short(value)}, not {short(reference['environment'].get(field))}"
+                     for field, value in record["environment"].items() if value != reference["environment"].get(field)]
+    if problems:
+        print("ERROR nothing written", *problems, sep="\n  ", file=sys.stderr)
+        return 1
+    for key, record in records.items():
+        print(f"{key}: {record['started_at']}, {record['seconds']} s, Python {record['environment']['python']}, "
+              f"{record['summary_line']}")
+    print(f"all {len(PASSES)} passes are from {here['commit']}, with a clean tree")
+    return write_manifests(results)
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--tier", choices=(CORE, PRIVILEGED, GOVERNED, ALL), default=CORE)
@@ -1019,7 +1194,23 @@ def main(argv: Optional[list[str]] = None) -> int:
                         help=f"1 to {KILL9_TRIALS} (default); fewer compares only the first N and never exits 0")
     parser.add_argument("--write-expected", action="store_true",
                         help="regenerate bench/expected/ instead of comparing (Linux, root, `live` extra)")
+    piece = parser.add_mutually_exclusive_group()
+    piece.add_argument("--list-passes", action="store_true", help="with --write-expected: name its passes and stop")
+    piece.add_argument("--pass", dest="only", choices=tuple(PASSES), metavar="NAME",
+                       help="with --write-expected: run this pass only and record it in --out")
+    piece.add_argument("--merge", action="store_true",
+                       help="with --write-expected: write bench/expected/ from the recorded passes in --out")
     args = parser.parse_args(argv)
+    if (args.list_passes or args.only or args.merge) and not args.write_expected:
+        parser.error("--list-passes, --pass and --merge belong to --write-expected")
+    if args.list_passes:
+        print(*PASSES, sep="\n")
+        return 0
+    if args.only or args.merge:
+        if args.out is None:
+            parser.error("--pass and --merge need --out, the same directory for all passes")
+        out = args.out.resolve()
+        return write_pass(out, args.only) if args.only else merge_passes(out)
     if not 1 <= args.kill9_trials <= KILL9_TRIALS:
         parser.error(f"--kill9-trials must be between 1 and {KILL9_TRIALS}")
     out = (args.out or ROOT / "runs" / time.strftime("reproduce-%Y%m%dT%H%M%S")).resolve()

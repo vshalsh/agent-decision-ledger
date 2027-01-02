@@ -9,6 +9,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -503,6 +504,213 @@ def test_write_expected_refuses_a_file_that_gave_no_outcome(tmp_path, monkeypatc
     assert written(2) == 1 and "checks.py" in capsys.readouterr().err and listing.read_text() == before
     (tmp_path / "tests/checks.py").unlink()
     assert written(3) == 0 and listing.read_text() != before
+
+
+# -- expected outcomes, written in pieces ------------------------------------------------
+
+@pytest.fixture
+def pieces(tmp_path, monkeypatch, routed):
+    """A small checkout, and a stand-in for the pytest process that writes a log as pytest would."""
+    if shutil.which("git") is None:
+        pytest.skip("needs git")
+    routed("decision_ledger/a.py", "")
+    routed(".gitignore", "/runs/\n/out*/\n")
+    git(tmp_path, "init", "-q")
+    git(tmp_path, "add", ".")
+    git(tmp_path, "commit", "-q", "-m", "x")
+    monkeypatch.setattr(reproduce, "source", real_source)
+    monkeypatch.setattr(reproduce, "missing", lambda *names: [])
+    monkeypatch.setattr(reproduce.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(reproduce.os, "geteuid", lambda: 0, raising=False)
+    monkeypatch.setattr(reproduce.os, "chown", lambda *args: None, raising=False)
+
+    class Stub:
+        root, out, code, outcome, before = tmp_path, tmp_path / "out", 0, "PASSED", staticmethod(lambda: None)
+
+        def run(self, step, name, *args, **options):
+            stub.before()
+            test = "tests/test_two.py" if "governed" in name else "tests/test_one.py"
+            second = "SKIPPED (needs root)" if self.user else "PASSED"
+            third = "" if self.live else f"{test}::test_only_without_live PASSED [ 99%]\n"
+            counts = f"{2 - bool(self.user) + (not self.live)} passed" + ", 1 skipped" * bool(self.user)
+            log = f"{test}::test_a {stub.outcome} [ 50%]\n{test}::test_b {second} [ 90%]\n{third}=== {counts} in 1s ===\n"
+            (self.out / name).write_text(log)
+            step["exit_code"] = stub.code
+            return stub.code, log
+
+        def expected(self, *args):
+            return reproduce.main(["--write-expected", *args])
+
+        def one(self, key):
+            return self.expected("--pass", key, "--out", str(self.out))
+
+        def all(self):
+            assert [self.one(key) for key in reproduce.PASSES] == [0] * len(reproduce.PASSES)
+
+        def merge(self):
+            return self.expected("--merge", "--out", str(self.out))
+
+        def manifests(self):
+            return {path.name: path.read_bytes() for path in (self.root / reproduce.EXPECTED).iterdir()}
+
+        def edit(self, key, seal, **changes):
+            path = self.out / key / reproduce.RECORD
+            record = json.loads(path.read_text())
+            for name, value in changes.items():
+                place = record
+                *parents, last = name.split("__")
+                for parent in parents:
+                    place = place[parent]
+                place[last] = value
+            if seal:
+                record["sha256"] = reproduce.record_digest(record)
+            path.write_text(json.dumps(record))
+
+    stub = Stub()
+    monkeypatch.setattr(reproduce.Context, "run", Stub.run)
+    return stub
+
+
+def test_passes_and_merge_write_the_same_bytes_as_one_command(pieces, capsys):
+    before = pieces.manifests()
+    assert pieces.expected("--out", str(pieces.root / "out1")) == 0
+    whole = pieces.manifests()
+    assert whole != before and b"test_only_without_live" in whole["tests.json"] and b"SKIPPED" in whole["tests.json"]
+    git(pieces.root, "checkout", "-q", "--", ".")
+    assert pieces.manifests() == before
+    pieces.all()
+    assert pieces.manifests() == before  # a pass alone writes no manifest
+    capsys.readouterr()
+    assert pieces.merge() == 0
+    assert pieces.manifests() == whole
+    out = capsys.readouterr().out
+    assert all(f"{key}: " in out for key in reproduce.PASSES) and "all 6 passes are from" in out
+    # The manifests are now changed files, and only these may be: the merge and a pass still work.
+    assert pieces.merge() == 0 and pieces.manifests() == whole
+    shutil.rmtree(pieces.out / "tests-user+live")
+    assert pieces.one("tests-user+live") == 0 and pieces.merge() == 0 and pieces.manifests() == whole
+
+
+def test_a_pass_records_its_circumstances(pieces):
+    assert pieces.one("tests-user+live") == 0
+    record = json.loads((pieces.out / "tests-user+live" / reproduce.RECORD).read_text())
+    head = git(pieces.root, "rev-parse", "HEAD").strip()
+    assert record["tree_at_start"] == record["tree_at_end"] == {"commit": head, "clean": True, "changed_files": []}
+    assert record["pass"] == "tests-user+live" and record["pytest_exit_code"] == 0
+    assert record["summary_line"] == "1 passed, 1 skipped in 1s"
+    assert record["started_at"] <= record["finished_at"]
+    environment = record["environment"]
+    assert (environment["python"], environment["executable"]) == (reproduce.platform.python_version(), sys.executable)
+    assert environment["platform"] and any(p.startswith("pytest==") for p in environment["packages"])
+    assert pieces.one("tests-user+live") == 2  # never over an earlier one
+
+
+def spoil_commit(pieces):
+    git(pieces.root, "commit", "-q", "--allow-empty", "-m", "y")
+
+
+def spoil_one_commit(pieces):
+    """All but one pass are of the new commit."""
+    spoil_commit(pieces)
+    for key in list(reproduce.PASSES)[1:]:
+        shutil.rmtree(pieces.out / key)
+        assert pieces.one(key) == 0
+
+
+def spoil_log(pieces):
+    log = pieces.out / "tests-user+live" / "pytest_suite.txt"
+    log.write_text(log.read_text().replace("SKIPPED (needs root)", "PASSED"))
+
+
+def spoil_record_text(pieces):
+    path = pieces.out / "tests-user+live" / reproduce.RECORD
+    path.write_text(path.read_text()[:200])
+
+
+def spoil_copy(pieces):
+    shutil.rmtree(pieces.out / "tests-root+nolive")
+    shutil.copytree(pieces.out / "tests-user+live", pieces.out / "tests-root+nolive")
+
+
+@pytest.mark.parametrize("spoil, says", [
+    (lambda p: shutil.rmtree(p.out / "tests-user+live"), ["tests-user+live: missing"]),
+    (lambda p: (p.out / "tests-user+live" / reproduce.RECORD).unlink(), ["tests-user+live: started, but did not finish"]),
+    (spoil_commit, [f"{key}: made at commit" for key in reproduce.PASSES]),
+    (spoil_one_commit, ["tests-root+live: made at commit"]),
+    (lambda p: (p.root / "tests/test_one.py").write_text("def test_a(): pass\n"), ["not a Git checkout with a clean tree", "test_one"]),
+    (lambda p: p.edit("tests-user+live", True, tree_at_start__clean=False, tree_at_start__changed_files=["x"]),
+     ["tests-user+live: the tree was not clean at the start of the pass: ['x']"]),
+    (lambda p: p.edit("tests-user+live", True, tree_at_end__clean=False), ["not clean at the end of the pass"]),
+    (lambda p: p.edit("tests-user+live", True, environment__python="3.13.1"),
+     ["tests-user+live: another python than tests-root+live: \"3.13.1\""]),
+    (lambda p: p.edit("tests-user+live", True, environment__executable="/x"), ["another executable"]),
+    (lambda p: p.edit("tests-user+live", True, environment__packages=[]), ["another packages"]),
+    (lambda p: p.edit("tests-user+live", False, pytest_exit_code=0, summary_line="2 passed in 1s"), ["edited or damaged"]),
+    (lambda p: p.edit("tests-user+live", True, summary_line="2 passed in 1s"), ["not that of the log"]),
+    (lambda p: p.edit("tests-user+live", True, pytest_exit_code=-9), ["pytest exited -9"]),
+    (spoil_log, ["tests-user+live: pytest_suite.txt is not the log that was recorded"]),
+    (spoil_record_text, ["tests-user+live: cannot be read"]),
+    (spoil_copy, ["tests-root+nolive: pass.json is not the record of this pass"]),
+], ids=["missing", "killed", "commit", "one-commit", "dirty-now", "dirty-start", "dirty-end", "interpreter", "path",
+        "packages", "edited", "summary", "exit-status", "log", "truncated", "copied"])
+def test_the_merge_writes_nothing_if_a_pass_does_not_fit(pieces, capsys, spoil, says):
+    pieces.all()
+    before = pieces.manifests()
+    spoil(pieces)
+    capsys.readouterr()
+    assert pieces.merge() == 1
+    err = capsys.readouterr().err
+    assert "ERROR nothing written" in err and all(text in err for text in says), err
+    assert pieces.manifests() == before
+
+
+def test_a_pass_that_is_not_clean_or_not_green_cannot_be_merged(pieces, capsys):
+    key = "tests-root+live"
+    (pieces.root / "new.py").write_text("")
+    assert pieces.one(key) == 1 and "clean tree" in capsys.readouterr().err and not (pieces.out / key).exists()
+    (pieces.root / "new.py").unlink()
+    pieces.all()
+    before = pieces.manifests()
+
+    def again(says):
+        shutil.rmtree(pieces.out / key)
+        assert pieces.one(key) == 1 and "cannot be merged" in capsys.readouterr().err
+        assert pieces.merge() == 1 and says in capsys.readouterr().err and pieces.manifests() == before
+
+    pieces.before = lambda: (pieces.root / "new.py").write_text("")  # while the pass runs
+    again("not clean at the end")
+    (pieces.root / "new.py").unlink()
+    pieces.before = lambda: None
+    pieces.outcome = "FAILED"
+    again("'tests/test_one.py::test_a': 'FAILED'")
+
+
+def test_a_pass_that_is_killed_leaves_no_record(pieces, capsys):
+    def killed():
+        raise KeyboardInterrupt
+
+    pieces.before = killed
+    with pytest.raises(KeyboardInterrupt):
+        pieces.one("tests-root+live")
+    assert pieces.merge() == 1 and "tests-root+live: started, but did not finish" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("args", [
+    ["--merge", "--out", "x"], ["--pass", "tests-root+live", "--out", "x"], ["--list-passes"],
+    ["--write-expected", "--merge"], ["--write-expected", "--pass", "tests-root+live"],
+    ["--write-expected", "--pass", "other", "--out", "x"],
+    ["--write-expected", "--merge", "--pass", "tests-root+live", "--out", "x"]])
+def test_the_options_for_pieces_are_refused_where_they_make_no_sense(args):
+    with pytest.raises(SystemExit) as stopped:
+        reproduce.main(args)
+    assert stopped.value.code == 2
+
+
+def test_the_passes_are_listed(capsys):
+    assert reproduce.main(["--write-expected", "--list-passes"]) == 0
+    assert capsys.readouterr().out.split() == [
+        "tests-root+live", "governed_tests-root+live", "tests-user+live", "governed_tests-user+live",
+        "tests-root+nolive", "tests-user+nolive"]
 
 
 def test_a_module_skipped_as_a_whole_is_an_outcome():
