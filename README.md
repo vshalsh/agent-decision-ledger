@@ -521,8 +521,9 @@ scripts/reproduce-in-container.sh             # with Docker
 python3 scripts/reproduce.py --tier core      # without; needs only pytest
 ```
 
-It exits 0 only if every step ran in full on a clean tree and nothing differed; the other codes are
-explained [there](REPRODUCING.md#what-reproduced-means-and-does-not-mean). The result names skipped tests and
+It exits 0 only if it ran every step of the chosen tier on a clean tree and nothing differed; the other codes are
+explained [there](REPRODUCING.md#what-reproduced-means-and-does-not-mean). Exit 0 does not always mean that every test
+ran: some skip without root, and in a shallow clone those that need an earlier commit. The result then says how many. It also names
 any Python version other than 3.12, which is the one the reproduction is tested with, on Linux x86_64. What was seen
 on other versions is under [supported platforms](REPRODUCING.md#supported-platforms).
 
