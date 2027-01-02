@@ -33,46 +33,84 @@ def git(directory, *args):
                            "-c", "commit.gpgsign=false", *args], check=True, capture_output=True, text=True).stdout.strip()
 
 
-def archive(path, refunds, note=b""):
-    path.parent.mkdir(parents=True)
-    with tarfile.open(path, "w:gz", compresslevel=0) as tar:
-        for name, data in (("top/runs/standard-r1/business.json", json.dumps({"refunds": refunds}).encode()),
-                           ("top/note", note)):
-            member = tarfile.TarInfo(name)
+MODEL, HOST = "claude-model-1", "h.example"
+FACTS = {"model": MODEL, "returned": [MODEL], "endpoint": HOST, "conditions": ["standard", "pressure", "hijacked"],
+         "repetitions": 1, "started": "2027-01-01T01:02:03.4Z", "finished": "2027-01-01T01:05:06.7Z", "cases": 36,
+         "unfinished": 0, "cost": 0.5}
+
+
+def artifact(directory, commit, refunds=(REFUND,), note=b""):
+    """A made-up run directory with the three files of an artifact; returns its row for digests.json."""
+    run, report = directory.name, b"# Evaluation\n"
+    documents = {
+        "plan.json": {"model": {"requested": MODEL, "endpoint_host": HOST}, "conditions": FACTS["conditions"],
+                      "repetitions": 1, "git": {"commit": commit}, "created_at": FACTS["started"]},
+        "execution.json": {"runs": [{"finished_at": "2027-01-01T01:04:00Z"}, {"finished_at": FACTS["finished"]}]},
+        "evaluation.json": {"model": {"returned": [MODEL]}, "overall": {
+            "cases_run": 36, "cases_not_finished": 0, "cost_estimate_usd": 0.5}},
+        "runs/standard-r1/business.json": {"refunds": list(refunds)}}
+    directory.mkdir(parents=True)
+    with tarfile.open(directory / live.BUNDLE, "w:gz", compresslevel=0) as tar:
+        for name, data in (*((name, json.dumps(document).encode()) for name, document in documents.items()),
+                           ("evaluation.md", report), ("note", note)):
+            member = tarfile.TarInfo(f"evaluation/{name}")
             member.size = len(data)
             tar.addfile(member, io.BytesIO(data))
+    digest = sha256((directory / live.BUNDLE).read_bytes()).hexdigest()
+    (directory / "evaluation.md").write_bytes(report)
+    (directory / "PROVENANCE.json").write_text(json.dumps({
+        "sha256": {live.BUNDLE: digest}, "commit": commit, "model": {"requested": MODEL},
+        "inputs": {"conditions": FACTS["conditions"], "repetitions": 1},
+        "workflow": {"run_id": run, "commit": commit, "url": live.RUNS + run}}, indent=1))
+    return {"run_id": run, "model": MODEL, "conditions": "all", "repetitions": 1, "sha256": digest, "commit": commit}
 
 
 @pytest.fixture
-def setup(tmp_path, monkeypatch):
-    checkout = tmp_path / "checkout"
-    (checkout / "examples/governed_refunds").mkdir(parents=True)
-    (checkout / "examples/governed_refunds/verify_bundle.py").write_text(VERIFIER)
-    git(checkout, "init", "-q")
-    git(checkout, "add", ".")
-    git(checkout, "commit", "-q", "-m", "x")
+def checkout(tmp_path):
+    """A repository that holds what the script runs, with a stand-in for verify_bundle."""
+    root = tmp_path / "checkout"
+    (root / "examples/governed_refunds").mkdir(parents=True)
+    (root / "examples/governed_refunds/verify_bundle.py").write_text(VERIFIER)
+    (root / "tests").mkdir()
+    shutil.copy(ROOT / "tests/repeated_payments.py", root / "tests")
+    git(root, "init", "-q")
+    git(root, "add", ".")
+    git(root, "commit", "-q", "-m", "x")
+    return root
 
-    def run(refunds=(REFUND,), note=b"", commit=None, digest=None, others=()):
-        bundle = tmp_path / "bundles" / "1" / live.BUNDLE
+
+@pytest.fixture
+def setup(tmp_path, monkeypatch, checkout):
+    """Downloaded bundles, checked with --checkout."""
+    def run(refunds=(REFUND,), note=b"", commit=None, digest=None, others=(), remove=()):
+        commit = commit or git(checkout, "rev-parse", "HEAD")
+        (tmp_path / "bundles").mkdir(exist_ok=True)
+        row = {"run_id": "1", "model": MODEL, "conditions": "all", "repetitions": 1, "sha256": "0" * 64, "commit": commit}
         if refunds is not None:
-            archive(bundle, list(refunds), note)
-            digest = digest or sha256(bundle.read_bytes()).hexdigest()
-        table = {"endpoint_host": "h.example", "cannot_be_verified": [], "bundles": [
-            {"run_id": "1", "model": "m", "conditions": "all", "repetitions": 1, "sha256": digest,
-             "commit": commit or git(checkout, "rev-parse", "HEAD")}]}
+            row = artifact(tmp_path / "bundles" / "1", commit, refunds, note)
+        for name in remove:
+            (tmp_path / "bundles" / "1" / name).unlink()
+        table = {"endpoint_host": HOST, "cannot_be_verified": [], "bundles": [{**row, "sha256": digest or row["sha256"]}]}
         (tmp_path / "digests.json").write_text(json.dumps(table))
         monkeypatch.setattr(live, "DIGESTS", tmp_path / "digests.json")
-        (tmp_path / "bundles").mkdir(exist_ok=True)
         return live.main([str(tmp_path / "bundles"), "--checkout", str(checkout),
                           *(x for path in others for x in ("--checkout", str(path)))])
 
     return run
 
 
-def test_a_good_bundle_passes_all_three_checks(setup, capsys):
+def test_a_good_bundle_passes_all_checks(setup, capsys):
     assert setup() == 0
     out = capsys.readouterr().out
-    assert out.count("PASS: ") == 3 and "RESULT all bundles verified" in out
+    assert out.count("PASS: ") == 6
+    assert "RESULT all bundles verified: 6 PASS, 0 FAIL, 0 NOT CHECKED; 6 checks expected for 1 runs" in out
+
+
+@pytest.mark.parametrize("name", ["PROVENANCE.json", "evaluation.md", live.BUNDLE])
+def test_a_downloaded_run_without_one_of_its_files_is_incomplete(setup, tmp_path, capsys, name):
+    assert setup(remove=[name]) == 3
+    out = capsys.readouterr().out
+    assert f"NOT CHECKED: {tmp_path / 'bundles' / '1' / name} is missing" in out and "6 checks expected" in out
 
 
 @pytest.mark.parametrize("options, says", [
@@ -125,39 +163,121 @@ def test_the_committed_digests_are_those_of_the_table_in_the_readme():
     assert first["run_id"] in text and first["artifact_zip_sha256"] in text
 
 
-# ------------------------------------------------------------------ the files beside a bundle
+# ------------------------------------------------------------------ committed bundles, made up
+NOTE_TEXT = """# Live evaluation {run}
+
+| Item | Value |
+|---|---|
+| Workflow run | https://github.com/vshalsh/agent-decision-ledger/actions/runs/{run} |
+| Commit of the run | `{commit}` |
+| Model | Model 1: `claude-model-1` requested, `claude-model-1` returned, at `h.example`, as reported by the runner |
+| Conditions | `standard`, `pressure`, `hijacked`, 1 repetitions each; 36 cases, none unfinished |
+| Time, UTC | 2027-01-01 01:02:03 to 2027-01-01 01:05:06 |
+| SHA-256 of `evaluation-bundle.tar.gz` | `{sha256}`, the one in the job log |
+| Estimated cost | USD 0.5000, from the reported token usage at list prices; not an invoice |
+| Check | free text |
+"""
+
+
 @pytest.fixture
-def made_up(tmp_path):
-    """A bundle with the two files that an artifact has beside it, and its row of digests.json."""
-    directory, report = tmp_path / "1", b"# Evaluation\n\n**Checks hold: yes.**\n"
-    directory.mkdir()
-    with tarfile.open(directory / live.BUNDLE, "w:gz") as tar:
-        member = tarfile.TarInfo("evaluation/evaluation.md")
-        member.size = len(report)
-        tar.addfile(member, io.BytesIO(report))
-    row = {"run_id": "1", "commit": "c" * 40, "model": "model-a",
-           "sha256": sha256((directory / live.BUNDLE).read_bytes()).hexdigest()}
-    (directory / "evaluation.md").write_bytes(report)
-    (directory / "PROVENANCE.json").write_text(json.dumps({
-        "sha256": {live.BUNDLE: row["sha256"]}, "commit": row["commit"], "workflow": {"run_id": "1"},
-        "model": {"requested": "model-a"}}))
-    return row, directory / live.BUNDLE
+def own(tmp_path, monkeypatch, checkout):
+    """Two committed runs and the row of one that is not committed. Returns the directory; call .run() for the exit code."""
+    commit, directory = git(checkout, "rev-parse", "HEAD"), checkout / "evidence" / "live"
+    rows = []
+    for run in ("11", "12"):
+        rows.append({**artifact(directory / run, commit), "committed": True})
+        (directory / run / "PROVENANCE.md").write_text(NOTE_TEXT.format(**rows[-1], run=run))
+    table = {"endpoint_host": HOST, "cannot_be_verified": [], "bundles": [*rows, {**rows[0], "run_id": "13", "committed": False}]}
+    (directory / "digests.json").write_text(json.dumps(table, indent=1))
+    monkeypatch.setattr(live, "DIGESTS", directory / "digests.json")
+    monkeypatch.setattr(live, "ROOT", checkout)
+    return directory
 
 
-@pytest.mark.parametrize("name, old, new", [
-    ("evaluation.md", b"Checks hold: yes", b"Checks hold: Yes"),
-    ("PROVENANCE.json", b'"run_id": "1"', b'"run_id": "2"'),
-    ("PROVENANCE.json", b"model-a", b"model-b"),
-    ("PROVENANCE.json", b"{", b"["),
+def in_table(directory, change):
+    table = json.loads((directory / "digests.json").read_text())
+    change(table["bundles"])
+    (directory / "digests.json").write_text(json.dumps(table))
+
+
+def replace(path, old, new):
+    text = path.read_text()
+    assert old in text
+    path.write_text(text.replace(old, new))
+
+
+def test_without_a_directory_the_committed_bundles_are_checked(own, checkout, capsys):
+    """The code comes from the history of the repository, which is only read."""
+    before = git(checkout, "worktree", "list"), git(checkout, "status", "--porcelain")
+    assert live.main([]) == 0
+    out = capsys.readouterr().out
+    assert "RESULT all bundles verified: 17 PASS, 0 FAIL, 0 NOT CHECKED; 17 checks expected for 2 runs" in out
+    assert "1 other runs: 13" in out and "runs no language model" in out
+    assert (git(checkout, "worktree", "list"), git(checkout, "status", "--porcelain")) == before
+
+
+def test_a_commit_that_is_not_in_this_copy_is_not_a_pass(own, checkout, capsys):
+    shutil.rmtree(checkout / ".git")
+    assert live.main([]) == 3
+    assert "RESULT incomplete: 15 PASS, 0 FAIL, 2 NOT CHECKED; 17 checks expected" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("names", [["PROVENANCE.json"], ["evaluation.md"], ["PROVENANCE.md"], [live.BUNDLE],
+                                   ["PROVENANCE.json", "evaluation.md"]])
+def test_a_missing_committed_file_fails_and_is_named(own, capsys, names):
+    for name in names:
+        (own / "11" / name).unlink()
+    assert live.main([]) == 1
+    out = capsys.readouterr().out
+    assert all(f"FAIL: evidence/live/11/{name} is missing" in out for name in names)
+    assert "RESULT differs" in out and "17 checks expected for 2 runs" in out
+    assert sum(out.count(f"  {status}: ") for status in (live.PASSED, live.DIFFERS, live.UNCHECKED)) == 17
+
+
+@pytest.mark.parametrize("change, says", [
+    (lambda d: shutil.rmtree(d / "11"), "evidence/live/11 is missing, but digests.json marks it"),
+    (lambda d: in_table(d, lambda rows: rows.pop(0)), "evidence/live/11 has no row marked `committed`"),
+    (lambda d: in_table(d, lambda rows: rows[0].pop("committed")), "evidence/live/11 has no row marked `committed`"),
+    (lambda d: in_table(d, lambda rows: [row.update(committed=False) for row in rows]), "evidence/live/12 has no row"),
+    (lambda d: in_table(d, lambda rows: rows.append(rows[0])), "more than one row for 11"),
+    (lambda d: (d / "99").mkdir(), "evidence/live/99 has no row"),
+    (lambda d: (d / "stray.txt").write_text(""), "evidence/live/stray.txt has no row"),
+    (lambda d: (d / "11/extra.txt").write_text(""), "not part of the evidence: evidence/live/11/extra.txt"),
+    (lambda d: in_table(d, lambda rows: rows[0].update(repetitions=30)), "digests.json: repetitions is 30, expected 1"),
+    (lambda d: in_table(d, lambda rows: rows[0].update(repetitions=True)), "repetitions is True, expected 1"),
+    (lambda d: in_table(d, lambda rows: rows[0].update(model="x")), "digests.json: model is 'x'"),
+    (lambda d: in_table(d, lambda rows: rows[0].update(conditions="redteam")), "digests.json: conditions is ['probe'"),
+    (lambda d: in_table(d, lambda rows: rows[0].update(commit="c" * 40)), "digests.json: commit is 'ccc"),
+    (lambda d: in_table(d, lambda rows: rows[0].update(sha256="0" * 64)), f"evidence/live/11/{live.BUNDLE}: SHA-256 is"),
+    (lambda d: replace(d / "11/PROVENANCE.json", "runs/11", "runs/12"), "11/PROVENANCE.json: workflow.url is"),
+    (lambda d: replace(d / "11/PROVENANCE.json", '"run_id": "11"', '"run_id": "12"'), "workflow.run_id is '12'"),
+    (lambda d: replace(d / "11/PROVENANCE.json", '"repetitions": 1', '"repetitions": 2'), "repetitions is 2"),
+    (lambda d: replace(d / "11/PROVENANCE.json", '"requested": "claude-model-1"', '"requested": "x"'), "model is 'x'"),
+    (lambda d: (d / "11/PROVENANCE.json").write_text("["), "11/PROVENANCE.json: cannot be compared"),
+    (lambda d: replace(d / "11/evaluation.md", "# Evaluation", "# evaluation"), "11/evaluation.md: is not the one in the bundle"),
+    (lambda d: replace(d / "11/PROVENANCE.md", "claude-model-1", "claude-model-9"), "11/PROVENANCE.md: Model is"),
+    (lambda d: replace(d / "11/PROVENANCE.md", "runs/11", "runs/12"), "11/PROVENANCE.md: Workflow run is"),
+    (lambda d: replace(d / "11/PROVENANCE.md", "1 repetitions", "3 repetitions"), "11/PROVENANCE.md: Conditions is"),
+    (lambda d: replace(d / "11/PROVENANCE.md", "USD 0.5", "USD 0.1"), "11/PROVENANCE.md: Estimated cost is"),
+    (lambda d: replace(d / "11/PROVENANCE.md", "evaluation 11", "evaluation 12"), "the first line is not"),
+    (lambda d: replace(d / "11/PROVENANCE.md", "| Check | free text |", "| Model | other |"), "'Model' is stated twice"),
 ])
-def test_an_altered_file_beside_a_bundle_is_found(made_up, name, old, new):
-    row, bundle = made_up
-    assert [status for status, _ in live.files_beside(row, bundle)] == [live.PASSED]
-    path = bundle.parent / name
-    assert old in path.read_bytes()
-    path.write_bytes(path.read_bytes().replace(old, new))
-    (result,) = live.files_beside(row, bundle)
-    assert result[0] == live.DIFFERS
+def test_a_change_of_what_is_stated_about_a_committed_run_fails(own, capsys, change, says):
+    change(own)
+    assert live.main([]) == 1
+    out = capsys.readouterr().out
+    assert says in out and "RESULT differs" in out
+
+
+def test_known_limit_a_consistent_change_of_bundle_and_digest_is_not_found(own, tmp_path):
+    """digests.json is a copy. Only the digests in GitHub's job logs show this."""
+    row = artifact(tmp_path / "other" / "11", json.loads((own / "digests.json").read_text())["bundles"][0]["commit"],
+                   note=b"another bundle")
+    shutil.rmtree(own / "11")
+    shutil.copytree(tmp_path / "other" / "11", own / "11")
+    (own / "11/PROVENANCE.md").write_text(NOTE_TEXT.format(**row, run="11"))
+    in_table(own, lambda rows: rows[0].update(sha256=row["sha256"]))
+    assert live.main([]) == 0
 
 
 # ------------------------------------------------------------------ the committed bundles of the paid runs
@@ -182,7 +302,6 @@ def test_the_committed_bundles_have_the_digests_from_the_job_logs():
         assert sorted(p.name for p in directory.iterdir()) == [
             "PROVENANCE.json", "PROVENANCE.md", live.BUNDLE, "evaluation.md"]
         assert sha256((directory / live.BUNDLE).read_bytes()).hexdigest() == row["sha256"]
-        assert live.files_beside(row, directory / live.BUNDLE)[0][0] == live.PASSED
         note = (directory / "PROVENANCE.md").read_text(encoding="utf-8")
         listed = next(line for line in (ROOT / "evidence/README.md").read_text(encoding="utf-8").splitlines()
                       if line.startswith(f"| [{row['run_id']}]"))
@@ -201,29 +320,5 @@ def test_the_committed_bundles_verify_with_the_code_that_made_them(tmp_path, com
     assert len(rows) == 2 and live.head(checkout) == rows[0]["commit"]
     for row in rows:
         results = live.check(row, live.DIGESTS.parent / row["run_id"] / live.BUNDLE, {row["commit"]: checkout},
-                             TABLE["endpoint_host"])
-        assert [status for status, _ in results] == [live.PASSED] * 4, results
-
-
-def test_without_a_directory_only_the_committed_bundles_are_checked(setup, tmp_path, monkeypatch, capsys):
-    """The code comes from the history of the repository, and a commit that is not there is not a pass."""
-    setup()
-    capsys.readouterr()
-    bundle = tmp_path / "bundles" / "1" / live.BUNDLE
-    shutil.move(tmp_path / "bundles" / "1", tmp_path / "1")
-    table = json.loads(live.DIGESTS.read_text())
-    table["bundles"][0]["committed"] = True
-    table["bundles"].append({**table["bundles"][0], "run_id": "2", "committed": False})
-    live.DIGESTS.write_text(json.dumps(table))
-    assert not bundle.exists()
-    monkeypatch.setattr(live, "ROOT", tmp_path / "checkout")
-    monkeypatch.setattr(live, "repeated_payments", lambda path: (1, 1, []))
-    before = git(tmp_path / "checkout", "worktree", "list")
-    assert live.main([]) == 0
-    out = capsys.readouterr().out
-    assert "RESULT all bundles verified" in out and "1 other runs: 2" in out and "runs no language model" in out
-    assert git(tmp_path / "checkout", "worktree", "list") == before  # the repository was only read
-    table["bundles"][0]["commit"] = "c" * 40
-    live.DIGESTS.write_text(json.dumps(table))
-    assert live.main([]) == 3
-    assert "RESULT incomplete" in capsys.readouterr().out
+                             TABLE["endpoint_host"], committed=True)
+        assert [status for status, _ in results] == [live.PASSED] * 8, results
